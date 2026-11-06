@@ -16,6 +16,10 @@ struct TraeEdition {
 };
 
 struct AuthData {
+    std::string credentialId;
+    std::string credentialGeneration;
+    std::string devicePrivateBlob; // CNG P-256 private blob; persisted only under DPAPI
+    Json deviceInfo;
     std::string accessToken;   // token
     std::string refreshToken;
     std::string userId;
@@ -23,6 +27,8 @@ struct AuthData {
     long long expiredTs = 0;   // 归一为秒级时间戳；0 = 未知
     std::string host;          // 账号绑定的 API host（可能为空）
     std::string clientId;
+    std::string tenantId, tenantName, loginScope;
+    bool isSaas() const { return scope == "saas" && (loginScope.empty() || loginScope == "saas"); }
     // psd (providerSpecificData) 常用字段
     std::string webId, bizUserId, userUniqueId, scope, tenant, region, aiRegion,
         appLanguage, appVersion, userRegion, userIdentity;

@@ -12,8 +12,31 @@ void WindowController::clearSavedHint(HWND hwnd) {
 
 void WindowController::restoreCreditsButton(HWND hwnd) {
     KillTimer(hwnd, kTimerCreditsHint);
-    setControlText(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), L"刷新积分");
+    setControlText(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), L"刷新用量");
     InvalidateRect(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), nullptr, FALSE);
+}
+
+long long WindowController::checkinLocalDay() {
+    return credentials::checkinDay();
+}
+
+void WindowController::startCheckin(HWND hwnd) {
+    auto accounts = AccountPool::instance().accounts();
+    if (credentials::busy() || accounts.empty() || accounts.front()->auth.isSaas() ||
+        checkinRunning_.exchange(true)) return;
+    checkinAccount_ = accounts.front();
+    checkinDay_ = checkinLocalDay();
+    checkinResult_ = 2;
+    if (uiCreated_) refreshStatusPage(hwnd);
+    // 使用发起时的账号快照，切换账号后仍将结果归给原账号。
+    checkinWorker_ = std::jthread([hwnd, day=checkinDay_, account=accounts.front()] {
+        int result = -1;
+        try {
+            result = AccountPool::instance().doCheckin(*account);
+            credentials::saveCheckinResult(*account,day,result);
+        } catch (...) { result = -1; }
+        PostMessageW(hwnd, WM_APP_CHECKIN_DONE, static_cast<WPARAM>(result), 0);
+    });
 }
 
 void WindowController::tickAutoCheckin(HWND hwnd) {
@@ -27,18 +50,13 @@ void WindowController::tickAutoCheckin(HWND hwnd) {
                                (local.tm_mon + 1) * 100 + local.tm_mday;
         int nowMin = local.tm_hour * 60 + local.tm_min;
         int targetMin = cfg.checkinHour * 60 + cfg.checkinMinute;
-        if (nowMin >= targetMin && lastAutoCheckinDay_.load() != today &&
-            !checkinRunning_.exchange(true)) {
-            checkinWorker_ = std::jthread([this, hwnd] {
-                bool any = false;
-                bool failed = false;
-                for (auto& account : AccountPool::instance().accounts())
-                {
-                    any = true;
-                    if (AccountPool::instance().doCheckin(*account) < 0) failed = true;
-                }
-                int result = !any || failed ? -1 : 1;
-                PostMessageW(hwnd, WM_APP_CHECKIN_DONE, static_cast<WPARAM>(result), 0);
+        if (nowMin < targetMin || checkinRunning_.load() || credentials::busy()) return;
+        if (credentials::hasDueCheckin(today,now)) {
+            checkinRunning_ = true;
+            checkinAccount_.reset();
+            checkinWorker_ = std::jthread([hwnd](std::stop_token stop) {
+                try { credentials::runAutoCheckins(stop); } catch (...) {}
+                PostMessageW(hwnd,WM_APP_CHECKIN_DONE,0,1);
             });
         }
     }
@@ -65,6 +83,7 @@ void WindowController::tickSecond(HWND hwnd) {
     // 使用记录页：每 2s 重读当前分页，积分落账后行内数字自动出现
     if (visible && activePage_ == PAGE_USAGE && pageUsage_ && (tick % 2 == 0))
         loadUsagePage(false);
+    if(visible && activePage_ == PAGE_CREDENTIALS) refreshCredentialsPage();
     tickAutoCheckin(hwnd);
 }
 

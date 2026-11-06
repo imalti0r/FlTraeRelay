@@ -1,6 +1,7 @@
 #pragma once
 #include "ui/UiControls.h"
 #include "accounts/AccountPool.h"
+#include "accounts/Credentials.h"
 #include "upstream/ModelCatalog.h"
 #include <atomic>
 #include <map>
@@ -35,6 +36,18 @@ private:
     HWND pageStatus_ = nullptr;
     HWND pageSettings_ = nullptr;
     HWND pageUsage_ = nullptr;
+    HWND pageCredentials_ = nullptr, navCredentials_ = nullptr;
+    int credentialPage_ = 0;
+    int credentialPagerX_ = 0, credentialSlotPage_[7] = {};
+    std::vector<CredentialRow> credentialRows_;
+    std::string credentialMessage_;
+    std::atomic<bool> credentialWorking_{false};
+    std::jthread credentialWorker_;
+    void createCredentialsControls();
+    void layoutCredentialsPage();
+    void paintCredentialsPage(visual::Canvas& dc,int width,int height);
+    void refreshCredentialsPage();
+    bool credentialCommand(int id,int code,HWND control);
     HWND navStatus_ = nullptr;
     HWND navSettings_ = nullptr;
     HWND navUsage_ = nullptr;
@@ -71,7 +84,10 @@ private:
     bool trayTipShown_ = false;
     std::atomic<bool> checkinRunning_{ false };
     std::atomic<bool> creditsRunning_{ false };
-    std::atomic<long long> lastAutoCheckinDay_{ -1 };
+    // 主线程维护，结果绑定发起签到时的账号和日期，避免刷新或切号串用。
+    std::weak_ptr<Account> checkinAccount_;
+    long long checkinDay_ = -1;
+    int checkinResult_ = 2; // 2=未查询，1=已签到，0=领取成功，-1=失败
     
     struct UsagePagerLayout {
         HWND window = nullptr;
@@ -136,6 +152,7 @@ private:
     void applySettingsInstant(HWND hwnd);
     void usagePagerItems(int cur, int total, int* slots);
     void layoutUsagePager(const UsagePagerLayout& layout);
+    int layoutPager(const UsagePagerLayout& layout, int prevId, int nextId, int slotId, int* slotPages);
     void loadUsagePage(bool forcePaint = true);
     void scrollUsageTo(int position);
     void layoutUsagePage();
@@ -143,6 +160,8 @@ private:
     void renderChrome(visual::Canvas& dc, HWND hwnd);
     void clearSavedHint(HWND hwnd);
     void restoreCreditsButton(HWND hwnd);
+    static long long checkinLocalDay();
+    void startCheckin(HWND hwnd);
     void tickAutoCheckin(HWND hwnd);
     void tickSecond(HWND hwnd);
     HICON appIcon();

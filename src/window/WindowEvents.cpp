@@ -11,6 +11,16 @@
 namespace ui {
 using namespace visual;
 
+namespace {
+void releaseCredentialNameFocus(HWND page, HWND target) {
+    HWND focused = GetFocus();
+    if (!focused || !page || GetParent(focused) != page) return;
+    const int id = GetDlgCtrlID(focused);
+    if (id >= IDC_CRED_NAME && id < IDC_CRED_NAME + CRED_PAGE_SIZE)
+        SetFocus(target); // 触发已有 EN_KILLFOCUS 保存名称并移除编辑光标。
+}
+}
+
 LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     int page = GetDlgCtrlID(hwnd) - kPageControlBase;
     switch (msg) {
@@ -29,6 +39,10 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        if (page == PAGE_CREDENTIALS) {
+            releaseCredentialNameFocus(hwnd, hwnd);
+            return 0;
+        }
         if (page != PAGE_USAGE) break;
         const auto bar = usageScrollbar(logicalWidth(hwnd), logicalHeight(hwnd),
             static_cast<int>(usageRows_.size()), usageScroll_);
@@ -95,6 +109,10 @@ LRESULT WindowController::handlePageMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
 LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto& cfg = Config::instance();
     switch (msg) {
+    case WM_LBUTTONDOWN:
+    case WM_NCLBUTTONDOWN:
+        releaseCredentialNameFocus(pageCredentials_, hwnd);
+        break;
     case WM_CREATE: {
         hwnd_ = hwnd;
         // 快照模式：窗口只作渲染宿主，初始化由 runSnapshot 显式执行，
@@ -195,8 +213,9 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 else if (def->kind == Ck::EffortBtn) state.selected = effortFromId(id) == effort_;
                 else if (def->kind == Ck::Check) state.checked = isChecked(id);
                 else if (def->kind == Ck::PagerSlot) {
-                    int page = pagerSlotPage_[id - IDC_PAGER_SLOT0];
-                    state.selected = page > 0 && page - 1 == usagePageIdx_;
+                    const bool credential = def->page == PAGE_CREDENTIALS;
+                    int page = credential ? credentialSlotPage_[id - IDC_CRED_SLOT0] : pagerSlotPage_[id - IDC_PAGER_SLOT0];
+                    state.selected = page > 0 && page - 1 == (credential ? credentialPage_ : usagePageIdx_);
                 }
             }
             drawOwnerButton(draw, state);
@@ -212,6 +231,7 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         int id = LOWORD(wp);
         int code = HIWORD(wp);
         const CtrlDef* def = ctrlDef(id);
+        if (credentialCommand(id,code,reinterpret_cast<HWND>(lp))) return 0;
         if (def && def->kind == Ck::NavTab && code == BN_CLICKED) setPage(def->page);
         else if (id == IDC_BTN_PAGE_PREV && code == BN_CLICKED) {
             if (usagePageIdx_ > 0) { usagePageIdx_--; usageScroll_ = 0; loadUsagePage(); }
@@ -255,22 +275,12 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 PostMessageW(hwnd, WM_APP_CREDITS_DONE, 0, 0);
             });
         } else if (id == IDC_BTN_CHECKIN && code == BN_CLICKED) {
-            if (checkinRunning_.exchange(true)) return 0;
-            setControlText(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN), L"签到中...");
-            InvalidateRect(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN), nullptr, FALSE);
-            checkinWorker_ = std::jthread([hwnd] {
-                bool any = false;
-                bool failed = false;
-                bool newlyClaimed = false;
-                for (auto& account : AccountPool::instance().accounts()) {
-                    any = true;
-                    int one = AccountPool::instance().doCheckin(*account);
-                    if (one < 0) failed = true;
-                    else if (one == 0) newlyClaimed = true;
-                }
-                int result = !any || failed ? -1 : newlyClaimed ? 0 : 1;
-                PostMessageW(hwnd, WM_APP_CHECKIN_DONE, static_cast<WPARAM>(result), 0);
-            });
+            auto accounts = AccountPool::instance().accounts();
+            if (!accounts.empty() && accounts.front()->auth.isSaas()) {
+                ShellExecuteW(hwnd, L"open", L"https://console.enterprise.trae.cn/personal/usage", nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
+            startCheckin(hwnd);
         } else if (id == IDC_CB_MODEL && code == CBN_SELCHANGE) {
             loadModelSelection(hwnd);
         } else if (def && def->kind == Ck::EffortBtn && code == BN_CLICKED) {
@@ -316,28 +326,19 @@ LRESULT WindowController::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     case WM_APP_CHECKIN_DONE: {
         checkinRunning_ = false;
+        if (lp == 1) {
+            if (uiCreated_) { refreshCredentialsPage(); refreshStatusPage(hwnd); }
+            return 0;
+        }
         int result = static_cast<int>(static_cast<INT_PTR>(wp));
-        if (result >= 0) {
-            time_t now = time(nullptr);
-            struct tm local{};
-            if (localtime_s(&local, &now) == 0) {
-                const long long today = (local.tm_year + 1900LL) * 10000 +
-                                       (local.tm_mon + 1) * 100 + local.tm_mday;
-                lastAutoCheckinDay_.store(today);
-            }
-        }
-        if (uiCreated_) {
-            setControlText(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN),
-                           result > 0 ? L"今日已签到" : result == 0 ? L"签到完成" : L"签到失败，重试");
-            InvalidateRect(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN), nullptr, FALSE);
-            refreshStatusPage(hwnd);
-        }
+        checkinResult_ = result;
+        if (uiCreated_) refreshStatusPage(hwnd);
         return 0;
     }
     case WM_APP_CREDITS_DONE:
         creditsRunning_ = false;
         if (uiCreated_) {
-            setControlText(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), L"积分已刷新");
+            setControlText(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), L"用量已刷新");
             InvalidateRect(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), nullptr, FALSE);
             SetTimer(hwnd, kTimerCreditsHint, 1500, nullptr); // 1.5s 后恢复按钮文字
             refreshStatusPage(hwnd);

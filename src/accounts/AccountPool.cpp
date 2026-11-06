@@ -1,10 +1,12 @@
 // AccountPool.cpp
 #include "accounts/AccountPool.h"
+#include "accounts/Credentials.h"
 #include "common/Crypto.h"
 #include "common/Http.h"
 #include "common/Log.h"
 #include "common/Settings.h"
 #include "accounts/TokenRefresh.h"
+#include "accounts/Saas.h"
 #include "upstream/Upstream.h"
 #include <windows.h>
 #include <algorithm>
@@ -17,34 +19,18 @@ AccountPool& AccountPool::instance() {
 }
 
 void AccountPool::autoDiscover() {
+    credentials::initialize();
+}
+
+bool AccountPool::replaceActive(std::shared_ptr<Account> account, std::function<void()> commit) {
     std::lock_guard<std::mutex> lk(m_mtx);
-    if (m_count.load() > 0) return;
-    auto editions = Storage::discoverEditions();
-    for (auto& ed : editions) {
-        auto acc = std::make_shared<Account>();
-        std::string err;
-        if (!Storage::readAuth(ed.userDir, acc->auth, err)) {
-            LOG_W("账号读取失败 [%s]: %s", ed.label.c_str(), err.c_str());
-            continue;
-        }
-        acc->machineId = Storage::readMachineId(ed.userDir);
-        // x-device-id 优先用 AHA/TTNet 注册设备 ID（发积分类接口按它校验设备），
-        // 读不到再退回 machineid/devDeviceId 兜底。
-        acc->deviceId = Storage::readAhaDeviceId(ed.userDir);
-        if (acc->deviceId.empty()) acc->deviceId = Storage::readDeviceId(ed.userDir);
-        acc->editionId = ed.id;
-        acc->nickname = "Trae-" + (acc->auth.userId.size() > 4 ? acc->auth.userId.substr(acc->auth.userId.size() - 4) : acc->auth.userId);
-        if (acc->machineId.empty())
-            acc->machineId = crypto::sha512Hex(acc->auth.userId + acc->auth.accessToken).substr(0, 32);
-        if (acc->deviceId.empty()) acc->deviceId = acc->machineId;
-        LOG_I("发现账号 %s（%s）token=%s", acc->nickname.c_str(), ed.label.c_str(),
-              logRedact(acc->auth.accessToken).c_str());
-        m_accounts.push_back(acc);
-        m_count.store((int)m_accounts.size());
-    }
-    if (m_count.load() == 0) {
-        LOG_E("未发现任何可用账号：请确认 Trae CN 已登录（%%APPDATA%%\\Trae CN）");
-    }
+    for (auto& current : m_accounts) if (current->active.load() > 0) return false;
+    if (commit) commit();
+    for (auto& current : m_accounts) if(current != account) current->retired = true;
+    m_accounts.clear();
+    if (account) m_accounts.push_back(account);
+    m_count.store((int)m_accounts.size());
+    return true;
 }
 
 std::shared_ptr<Account> AccountPool::acquire(int timeoutMs) {
@@ -81,7 +67,8 @@ std::shared_ptr<Account> AccountPool::acquire(int timeoutMs) {
                     }
                 }
             }
-            if (picked->tryAcquireSlot(maxC)) {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            if (!m_accounts.empty() && picked == m_accounts.front() && picked->tryAcquireSlot(maxC)) {
                 picked->lastRequestTs.store((long long)time(nullptr) * 1000);
                 return picked;
             }
@@ -99,11 +86,35 @@ void AccountPool::release(std::shared_ptr<Account> acc, bool ok, int errorCode) 
 }
 
 bool AccountPool::ensureFreshToken(Account& acc) {
-    std::lock_guard<std::mutex> lk(acc.refreshMtx);
+    std::lock_guard<std::recursive_mutex> lk(acc.refreshMtx);
+    if (acc.retired.load()) return false;
+    if (acc.credentialDirty) {
+        std::string error;
+        if (!credentials::persist(acc, error)) return false;
+        acc.credentialDirty = false;
+    }
     long long now = (long long)time(nullptr);
     if (!token::needsRefresh(acc.auth, now)) {
         // 未知过期时间且从未验证过：尝试刷新一次（fail-safe）
         if (acc.auth.expiredTs != 0) return true;
+    }
+    if (acc.auth.isSaas()) {
+        try { saas::refreshToken(acc.auth); }
+        catch (const std::exception& e) { LOG_W("企业凭据刷新失败: %s", e.what()); return acc.auth.expiredTs > now; }
+        std::string error; acc.credentialDirty = true;
+        if (!credentials::persist(acc, error)) return false;
+        acc.credentialDirty = false; return true;
+    }
+    if (!acc.auth.devicePrivateBlob.empty()) {
+        std::string error;
+        if (!credentials::refreshWeb(acc.auth, error)) {
+            LOG_W("网页登录凭据刷新失败: %s", error.c_str());
+            return acc.auth.expiredTs > now;
+        }
+        acc.credentialDirty = true;
+        if (!credentials::persist(acc, error)) return false;
+        acc.credentialDirty = false;
+        return true;
     }
     auto rr = token::exchangeToken(acc.auth);
     if (!rr.ok) {
@@ -111,6 +122,10 @@ bool AccountPool::ensureFreshToken(Account& acc) {
         return acc.auth.expiredTs == 0 || acc.auth.expiredTs > now; // 刷新失败但旧 token 可能仍有效
     }
     acc.auth = rr.auth;
+    std::string error;
+    acc.credentialDirty = true;
+    if (!credentials::persist(acc, error)) return false;
+    acc.credentialDirty = false;
     return true;
 }
 
@@ -293,6 +308,15 @@ void AccountPool::refreshCredits(Account* acc) {
     }
     for (auto& a : targets) {
         if (!ensureFreshToken(*a)) continue;
+        if (a->auth.isSaas()) {
+            try { saas::refreshUsage(*a); }
+            catch (const std::exception& e) {
+                LOG_W("企业用量查询失败: %s", e.what());
+                std::lock_guard usageLock(a->usageMtx);
+                a->enterpriseUsage.set("error", e.what());
+            }
+            continue;
+        }
         refreshPayIdentity(a.get());
         std::string host = "https://api.trae.cn";
         if (!a->auth.host.empty() && a->auth.host.find("http") == 0) host = a->auth.host;
@@ -314,6 +338,8 @@ void AccountPool::refreshCredits(Account* acc) {
         if (!Json::parse(resp.body, j)) continue;
         double credits = -1;
         if (findUsageSummaryDeep(j, credits) || findCreditsEventDeep(j, credits) || findCreditsFromPacks(j, credits)) {
+            a->creditsUpdated.fetch_add(1);
+            a->creditsCheckedAt.store((long long)time(nullptr));
             double old = a->credits.exchange(credits);
             LOG_I("账号 %s 积分: %.1f（原 %.1f）", a->nickname.c_str(), credits, old);
             // 使用记录落账：弹出该账号最老一条待结请求，差值=回填前-回填后
@@ -397,6 +423,7 @@ void AccountPool::refreshCreditsAsync(std::shared_ptr<Account> acc) {
 }
 
 bool AccountPool::updateCreditsFromEvent(Account& acc, const Json& event) {
+    if (acc.auth.isSaas()) return false;
     double credits = -1;
     if (findUsageSummaryDeep(event, credits) || findCreditsEventDeep(event, credits)) {
         double old = acc.credits.exchange(credits);
@@ -448,12 +475,12 @@ static void usageAppendLine(const UsageRecord& r) {
                      "{\"ts\":\"%s\",\"account\":\"%s\",\"model\":\"%s\",\"ep\":\"%s\","
                      "\"in\":%lld,\"out\":%lld,"
                      "\"cache\":%lld,\"before\":%.2f,\"after\":%.2f,\"delta\":%.4f,"
-                     "\"known\":%s,\"merged\":%s,\"ms\":%d,\"ok\":%s}\n",
+                     "\"known\":%s,\"merged\":%s,\"ms\":%d,\"ok\":%s,\"enterprise\":%s}\n",
                      tsbuf, usageJsonEscape(r.account).c_str(), usageJsonEscape(r.model).c_str(),
                      usageJsonEscape(r.endpoint).c_str(),
                      r.in, r.out, r.cache, r.creditsBefore, r.creditsAfter, r.creditsDelta,
                      r.creditsKnown ? "true" : "false", r.merged ? "true" : "false",
-                     r.ms, r.ok ? "true" : "false");
+                     r.ms, r.ok ? "true" : "false", r.enterprise ? "true" : "false");
     if (n <= 0) return;
     char day[16]{};
     strftime(day, sizeof(day), "%Y%m%d", &local);
@@ -494,6 +521,7 @@ void AccountPool::usageRecordPending(std::shared_ptr<Account> acc, const ModelCa
     r.out = outTok;
     r.cache = cacheTok;
     r.ms = ms;
+    if (acc->auth.isSaas()) { r.enterprise = true; usageAppend(r); return; }
     std::lock_guard<std::mutex> lk(m_usageMtx);
     m_usagePending.push_back({ std::move(acc), std::move(r) });
 }
@@ -533,6 +561,7 @@ static bool usageParseLine(const std::string& line, UsageRecord& r) {
     r.creditsAfter = j.get("after", Json((double)0)).asDouble(0);
     r.creditsDelta = j.get("delta", Json((double)0)).asDouble(0);
     r.creditsKnown = j.get("known", Json(false)).asBool(false);
+    r.enterprise = j.get("enterprise", Json(false)).asBool(false);
     r.merged = j.get("merged", Json(false)).asBool(false);
     r.ms = (int)j.get("ms", Json((double)0)).asDouble(0);
     r.ok = j.get("ok", Json(true)).asBool(true);
@@ -711,20 +740,23 @@ static bool findCheckinFlagDeep(const Json& j, bool& value, int depth = 0) {
         return false;
     };
     if (j.isObject()) {
-        // status 接口同时返回 checked_in（可签到资格）和
-        // did_checked_in（今天是否已领）。后者必须优先，否则会把
-        // 可签到账号误判为已签到，导致永远不调用 claim。
-        for (auto key : { "did_checked_in", "didCheckedIn" }) {
+        // 与官方客户端一致：checked_in 或 did_checked_in 任意为真即已签到，
+        // 避免 did_checked_in=false 覆盖 checked_in=true 后重复领取。
+        bool found = false;
+        for (auto key : { "checked_in", "did_checked_in", "didCheckedIn" }) {
             bool parsed = false;
-            if (parse(j.find(key), parsed)) { value = parsed; return true; }
+            if (parse(j.find(key), parsed)) {
+                found = true;
+                if (parsed) { value = true; return true; }
+            }
         }
+        if (found) { value = false; return true; }
         for (auto key : { "already_checked_in", "is_checked_in", "has_checked_in",
                           "isCheckIn", "checkedIn", "claimed", "alreadyClaimed",
                           "checkin_status", "checkinStatus" }) {
             bool parsed = false;
             if (parse(j.find(key), parsed)) { value = parsed; return true; }
         }
-        bool found = false;
         for (auto& m : j.members()) {
             bool child = false;
             if (findCheckinFlagDeep(m.second, child, depth + 1)) {
@@ -732,10 +764,7 @@ static bool findCheckinFlagDeep(const Json& j, bool& value, int depth = 0) {
                 return true;
             }
         }
-        // checked_in 仅作为老版本没有 did_checked_in 的最后回退。
-        bool checked = false;
-        if (parse(j.find("checked_in"), checked)) { value = checked; return true; }
-        return found;
+        return false;
     }
     if (j.isArray()) {
         for (size_t i = 0; i < j.size(); ++i) {
@@ -791,68 +820,76 @@ static bool findCodeDeep(const Json& j, int& code, int depth = 0) {
 }
 
 int AccountPool::doCheckin(Account& acc) {
+    if (acc.auth.isSaas() || acc.auth.userId.empty()) return -1;
     if (!ensureFreshToken(acc)) return -1;
-    std::string host = "https://api.trae.cn";
-    if (!acc.auth.host.empty() && acc.auth.host.find("http") == 0) host = acc.auth.host;
-    while (host.size() && host.back() == '/') host.pop_back();
+    std::string host = acc.auth.host.empty() ? "https://api.trae.cn" : acc.auth.host;
+    while (!host.empty() && host.back() == '/') host.pop_back();
     auto cfg = settings::get();
     auto hdr = ideHeaders(acc, cfg->ideVersion, cfg->ideVersionCode, false);
-    hdr.set("x-device-id", acc.deviceId.empty() ? acc.machineId : acc.deviceId);
+    // Web OAuth identity stays unchanged; only the checkin HTTP header uses this stable ID.
+    if (!acc.auth.devicePrivateBlob.empty())
+        hdr.set("x-device-id", crypto::checkinDeviceId(acc.auth.userId));
     Json request = Json::object();
     request.set("req_source", Json(acc.editionId == "work" ? 2 : 1));
-    auto st = http::send("POST", host + "/trae/api/v2/ug/checkin_credits/status", hdr, request.dump(), 15000);
-    Json j;
-    if (!st.ok() || !Json::parse(st.body, j)) {
-        LOG_W("账号 %s 签到状态请求失败: HTTP %d err=%s", acc.nickname.c_str(), st.status, st.error.c_str());
+    auto post = [&](const char* path, const Json& body, Json& out) {
+        hdr.set("x-request-id",crypto::genUuid());
+        auto response = http::send("POST",host + path,hdr,body.dump(),15000);
+        return response.ok() && Json::parse(response.body,out) && out.isObject();
+    };
+    auto state = [&](const Json& response) {
+        int code = 0;
+        if (findCodeDeep(response,code) && code != 0) return code == 9095 ? -2 : -1;
+        bool checked = false;
+        if (!findCheckinFlagDeep(response,checked)) return -1;
+        if (!checked) return 2;
+        const auto* accountFlag = response.find("checked_in");
+        if (accountFlag && accountFlag->isBool() && !accountFlag->asBool()) return -2;
+        return 1;
+    };
+    Json status;
+    if (!post("/trae/api/v2/ug/checkin_credits/status",request,status)) return -1;
+    int initial = state(status);
+    if (initial != 2) {
+        if (initial == 1) refreshCredits(&acc);
+        return initial;
+    }
+    // Account total is used for confirmation; remaining balance can change during concurrent chat.
+    auto total = [&](double& value) {
+        Json body=Json::object(), response;
+        body.set("require_usage",Json(true)); body.set("req_source",Json(0));
+        if (!post("/trae/api/v2/pay/ide_user_ent_usage",body,response)) return false;
+        int code=0;
+        if (findCodeDeep(response,code) && code!=0) return false;
+        auto summary=response.get("usage_summary",Json());
+        auto amount=summary.get("total_amount",Json());
+        if (!amount.isNumber()) return false;
+        value=amount.asDouble(); return true;
+    };
+    double before=0,after=0;
+    bool beforeKnown=total(before);
+    Json claim;
+    // A timeout may follow a successful upstream claim. Do not blindly replay it.
+    if (!post("/trae/api/v2/ug/checkin_credits/claim",request,claim)) {
+        if (post("/trae/api/v2/ug/checkin_credits/status",request,status) && state(status)==1) {
+            refreshCredits(&acc);
+            return -3;
+        }
         return -1;
     }
-    bool checked = false;
-    int statusCode = 0;
-    if (findCheckinFlagDeep(j, checked) && checked) {
-            LOG_I("账号 %s 今日已签到", acc.nickname.c_str());
-            return 1;
+    int code=0;
+    bool codeFound=findCodeDeep(claim,code);
+    if (codeFound && code!=0) {
+        LOG_W("Checkin rejected for %s: code=%d",acc.nickname.c_str(),code);
+        return code==9095 ? -2 : -1;
     }
-    if (findCodeDeep(j, statusCode) && statusCode == 9095) return 1;
-
-    // 9074「当前参与用户太多」是上游签到活动的并发限流，同一份请求换个时段就能成功
-    // （2026-09-19 实测：设计文档既定结论 9074→重试），退避重试等待窗口；
-    // 其余业务码维持一次性失败。
-    static constexpr int kClaimRetries = 5;
-    static constexpr int kRetryDelaySec[kClaimRetries] = { 15, 30, 45, 60, 60 };
-    for (int attempt = 0;; ++attempt) {
-        auto cl = http::send("POST", host + "/trae/api/v2/ug/checkin_credits/claim", hdr, request.dump(), 15000);
-        if (cl.status != 200) {
-            LOG_W("账号 %s 签到请求失败: HTTP %d", acc.nickname.c_str(), cl.status);
-            return -1;
-        }
-        bool parsed = Json::parse(cl.body, j);
-        int code = 0;
-        bool codeFound = parsed && findCodeDeep(j, code);
-        if (parsed && codeFound && code == 9074 && attempt < kClaimRetries) {
-            LOG_W("账号 %s 签到限流(9074)，%ds 后重试(%d/%d)", acc.nickname.c_str(),
-                  kRetryDelaySec[attempt], attempt + 1, kClaimRetries);
-            std::this_thread::sleep_for(std::chrono::seconds(kRetryDelaySec[attempt]));
-            continue;
-        }
-        bool already = codeFound && code == 9095;
-        bool flag = false;
-        bool flagFound = parsed && findCheckinFlagDeep(j, flag);
-        // 官方 claim：HTTP 200 且无业务码（或 code=0）才算成功。
-        // 响应不是合法 JSON 时绝不能误判成功（曾把非 JSON 的 200 拦截页
-        // 当成签到成功，积分实际一分没到账）。
-        bool success = parsed && (!codeFound || code == 0);
-        if (flagFound && flag) success = true;
-        if (success) {
-            LOG_I("账号 %s 签到成功", acc.nickname.c_str());
-            refreshCredits(&acc);
-            return 0;
-        } else if (already) {
-            LOG_I("账号 %s 今日已签到（9095）", acc.nickname.c_str());
-            return 1;
-        } else {
-            LOG_W("账号 %s 签到失败 code=%d body=%s", acc.nickname.c_str(), code,
-                  cl.body.substr(0, 200).c_str());
-            return -1;
-        }
+    if (!codeFound) return -3;
+    bool confirmed=post("/trae/api/v2/ug/checkin_credits/status",request,status) && state(status)==1;
+    bool afterKnown=total(after);
+    refreshCredits(&acc);
+    if (confirmed && beforeKnown && afterKnown && after>before) {
+        LOG_I("Checkin credited for %s: +%.1f",acc.nickname.c_str(),after-before);
+        return 0;
     }
+    LOG_W("Checkin accepted for %s; credit confirmation pending",acc.nickname.c_str());
+    return -3;
 }

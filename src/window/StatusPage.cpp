@@ -1,6 +1,7 @@
 #include "window/WindowController.h"
 #include "app/Config.h"
 #include "common/Stats.h"
+#include "accounts/Saas.h"
 #include <ctime>
 
 namespace ui {
@@ -45,30 +46,35 @@ void WindowController::paintStatusPage(Canvas& dc, int width, int) {
     paintPanel(dc, acct.x, acct.y, acct.w, acct.h);
     paintGroupLabel(dc, 60, 94, L"当前账号");
     auto& pool = AccountPool::instance();
-    if (pool.accounts().empty()) {
-        drawText(dc, L"未发现已登录的 Trae 账号",
+    auto accounts = pool.accounts();
+    if (accounts.empty()) {
+        drawText(dc, L"未启用账号",
                  { 60, 124, width - 120, 30 }, FMetric, C_TEXT,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        drawText(dc, L"请先在 Trae 客户端完成登录，再回到本页查看",
+        drawText(dc, L"请在凭据管理中加载默认目录或网页登录，并启用一个账号",
                  { 60, 172, width - 120, 26 }, FSmall, C_MUTED,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     } else {
-        auto& account = pool.accounts().front();
-        std::wstring nickname = toWide(account->nickname);
+        auto account = accounts.front();
+        std::wstring nickname = toWide(credentials::displayName(*account));
+        const bool enterprise = account->auth.isSaas();
+        if (enterprise) nickname += L" · 企业 SaaS";
         if (nickname.empty()) nickname = L"未命名账号";
-        drawText(dc, nickname, { 60, 120, width - 360, 32 }, FMetricSemibold, C_TEXT,
+        drawText(dc, nickname, { 60, 120, width - 360, enterprise ? 26 : 32 }, FMetricSemibold, C_TEXT,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        // 四列：小标签在上，读数在下
+        // 沿用四列间距，企业账号仅显示状态和今日 Token。
         const int columnWidth = (width - 120) / 4;
         const int valueWidth = columnWidth - 20;
         const int creditsX = 60 + columnWidth;
-        const int tokensX = 60 + columnWidth * 2;
+        const int tokensX = 60 + columnWidth * (enterprise ? 1 : 2);
         const int consumedX = 60 + columnWidth * 3;
         const auto today = stats::usageToday();
         paintGroupLabel(dc, 60, 164, L"状态");
-        paintGroupLabel(dc, creditsX, 164, L"积分");
         paintGroupLabel(dc, tokensX, 164, L"今日 Token");
-        paintGroupLabel(dc, consumedX, 164, L"今日积分消耗");
+        if (!enterprise) {
+            paintGroupLabel(dc, creditsX, 164, L"积分");
+            paintGroupLabel(dc, consumedX, 164, L"今日积分消耗");
+        }
         const bool queued = account->queued.load() > 0;
         const bool active = account->active.load() > 0;
         const wchar_t* stateText = queued ? L"排队中" : active ? L"请求中" : L"正常";
@@ -76,20 +82,22 @@ void WindowController::paintStatusPage(Canvas& dc, int width, int) {
         dc.ellipse({62, 194, 8, 8}, stateColor);
         drawText(dc, stateText, { 78, 182, valueWidth - 18, 32 }, FBody, C_TEXT,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        double amount = account->credits.load();
-        std::wstring credits = L"--";
-        if (amount >= 0) {
-            wchar_t buf[64]{};
-            swprintf(buf, 64, L"%.2f", amount);
-            credits = buf;
+        if (!enterprise) {
+            double amount = account->credits.load();
+            std::wstring credits = L"--";
+            if (amount >= 0) {
+                wchar_t buf[64]{};
+                swprintf(buf, 64, L"%.2f", amount);
+                credits = buf;
+            }
+            drawText(dc, credits, { creditsX, 180, valueWidth, 32 }, FMetricSemibold, C_TEXT,
+                     DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            drawText(dc, formatCreditsConsumed(today.creditsConsumed),
+                     { consumedX, 180, valueWidth, 32 }, FMetricSemibold, C_TEXT,
+                     DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
-        drawText(dc, credits, { creditsX, 180, valueWidth, 32 }, FMetricSemibold, C_TEXT,
-                 DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         drawText(dc, formatTokens(today.tokens),
                  { tokensX, 180, valueWidth, 32 }, FMetricSemibold, C_TEXT,
-                 DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        drawText(dc, formatCreditsConsumed(today.creditsConsumed),
-                 { consumedX, 180, valueWidth, 32 }, FMetricSemibold, C_TEXT,
                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
 
@@ -124,12 +132,12 @@ void WindowController::layoutStatusPage() {
 
 std::wstring WindowController::baseUrlText() {
     auto& cfg = Config::instance();
-    return L"http://" + toWide(cfg.serviceHost) + L":" + std::to_wstring(cfg.servicePort);
+    return L"http://" + toWide(cfg.serviceHost) + L":" + std::to_wstring(cfg.servicePort) + L"/v1";
 }
 
 void WindowController::createStatusControls() {
     auto& cfg = Config::instance();
-    makeControl(pageStatus_, L"刷新积分", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_CREDITS);
+    makeControl(pageStatus_, L"刷新用量", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_CREDITS);
     makeControl(pageStatus_, L"立即签到", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_BTN_CHECKIN);
     makeControl(pageStatus_, L"任意 Key", WS_VISIBLE | BS_OWNERDRAW | BS_NOTIFY, IDC_CHK_ANYKEY);
     setChecked(IDC_CHK_ANYKEY, cfg.allowAnyApiKey);
@@ -222,15 +230,31 @@ void WindowController::refreshStatusPage(HWND) {
     if (!pageStatus_) return;
     HWND urlEdit = GetDlgItem(pageStatus_, IDC_ED_BASEURL);
     if (urlEdit) setControlText(urlEdit, baseUrlText().c_str());
-    bool hasAccount = !AccountPool::instance().accounts().empty();
+    auto accounts = AccountPool::instance().accounts();
+    bool hasAccount = !accounts.empty();
     enableControl(GetDlgItem(pageStatus_, IDC_BTN_CREDITS), hasAccount);
     enableControl(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN),
-                 hasAccount && !checkinRunning_.load());
+                 hasAccount && !checkinRunning_.load() && !credentials::busy());
+    const wchar_t* checkinText = L"立即签到";
+    const auto today = checkinLocalDay();
+    if (hasAccount && accounts.front()->auth.isSaas()) {
+        checkinText = L"企业用量";
+    } else if (hasAccount) {
+        int result=credentials::savedCheckinResult(accounts.front()->auth.credentialId,today);
+        if(checkinAccount_.lock()==accounts.front() && checkinDay_==today) result=checkinResult_;
+        if (checkinRunning_.load()) checkinText = L"签到中...";
+        else if (result == 1) checkinText = L"今日已签到";
+        else if (result == 0) checkinText = L"签到完成";
+        else if (result == -2) checkinText = L"设备今日已签到";
+        else if (result == -3) checkinText = L"到账待确认";
+        else if (result < 0) checkinText = L"签到失败，重试";
+    }
+    setControlText(GetDlgItem(pageStatus_, IDC_BTN_CHECKIN), checkinText);
     // 比较账号卡真正显示的值；余额小数位、请求状态及跨日请求数均纳入。
     CardState current;
     if (hasAccount) {
-        const auto& account = AccountPool::instance().accounts().front();
-        current.nickname = toWide(account->nickname);
+        auto account = accounts.front();
+        current.nickname = toWide(credentials::displayName(*account));
         current.state = account->queued.load() > 0 ? 4 : account->active.load() > 0 ? 2 : 3;
         double amount = account->credits.load();
         wchar_t amountText[64]{};
@@ -238,6 +262,12 @@ void WindowController::refreshStatusPage(HWND) {
         current.credits = amount >= 0 ? amountText : L"--";
         const auto today = stats::usageToday();
         current.creditsConsumed = formatCreditsConsumed(today.creditsConsumed);
+        if (account->auth.isSaas()) {
+            current.nickname += L" · 企业 SaaS";
+            auto u = saas::usage(*account);
+            current.credits = toWide(saas::summary(u));
+            current.creditsConsumed = toWide(u.dump());
+        }
         current.tokens = today.tokens;
     }
     bool changed = previousCardWindow_ != pageStatus_ || current != previousCard_;

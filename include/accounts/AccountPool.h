@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <functional>
 #include "common/Json.h"
 #include "accounts/Storage.h"
 
@@ -19,13 +20,19 @@ struct Account {
     std::string deviceId;
     std::string editionId;     // cn / solo / sg
     std::string nickname;
+    mutable std::mutex usageMtx;
+    Json enterpriseUsage = Json::object(); // CNY quota/usage, separate from personal credits
     std::atomic<double> credits{ -1 };       // -1 = 未知
     std::atomic<int> payIdentity{ -1 };      // ide_user_pay_status.user_pay_identity：-1 未知，0=Free，>0 付费档
     std::atomic<int> active{ 0 };            // 当前并发会话数
     std::atomic<int> queued{ 0 };            // 当前上游排队会话数
     std::atomic<long long> lastUsedTs{ 0 };
     std::atomic<long long> lastRequestTs{ 0 };
-    std::mutex refreshMtx;                   // 令牌刷新串行化
+    mutable std::recursive_mutex refreshMtx; // 令牌刷新串行化
+    std::atomic<long long> creditsUpdated{0};
+    std::atomic<long long> creditsCheckedAt{0};
+    std::atomic<bool> retired{false};
+    bool credentialDirty = false; // guarded by refreshMtx
     std::mutex gateMtx;
     std::condition_variable gateCv;
 
@@ -55,6 +62,7 @@ struct UsageRecord {
     long long in = 0, out = 0, cache = 0;    // token 数（来自上游 token_usage）
     double creditsBefore = 0, creditsAfter = 0, creditsDelta = 0;
     bool creditsKnown = false;               // false = 积分未回填（显示 "--"）
+    bool enterprise = false;                 // account totals are not per-request costs
     bool merged = false;                     // true = 差值为多条并发合计
     int ms = 0;                              // 上游耗时
     bool ok = true;
@@ -64,7 +72,10 @@ class AccountPool {
 public:
     // 自动发现 + 解密全部账号
     void autoDiscover();
-    std::vector<std::shared_ptr<Account>>& accounts() { return m_accounts; }
+    std::vector<std::shared_ptr<Account>> accounts() {
+        std::lock_guard<std::mutex> lock(m_mtx); return m_accounts;
+    }
+    bool replaceActive(std::shared_ptr<Account> account, std::function<void()> commit = {});
 
     // Whether any account credentials were discovered.
     bool hasUsableAccount() {
@@ -108,7 +119,7 @@ public:
     long long usageCountToday(long long* tokens = nullptr, double* creditsConsumed = nullptr);
     // 退出时把未落账的记录写盘（积分未知口径），防丢条目。
     void usageFlushPending();
-    // 每日签到：0=领取成功，1=今日已领取，-1=失败
+    // 每日签到：0=到账已确认，1=今日已签到，-1=失败，-2=设备已签到，-3=到账待确认
     int doCheckin(Account& acc);
 
     static AccountPool& instance();
