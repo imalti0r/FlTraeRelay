@@ -69,7 +69,22 @@ flutter build windows --release --no-tree-shake-icons
 
 > `--no-tree-shake-icons` 禁用图标字体裁剪：Flutter 的 tree-shake 会误删部分 `selectedIcon` 字形，导致侧边导航选中态图标空白。
 
-安装包：安装 [Inno Setup](https://jrsoftware.org/isinfo.php) 后运行 `iscc dist_stage\installer.iss`。
+### 一键打包
+
+```powershell
+powershell -File tool\release.ps1              # 用当前 pubspec 版本
+powershell -File tool\release.ps1 -Version 1.5.1   # 指定版本
+powershell -File tool\release.ps1 -SkipInstaller   # 只出 portable zip
+```
+
+产物落在 `dist_stage\`：
+
+- `FlTraeRelay-v<ver>-portable-win-x64.zip`（解压即用）
+- `FlTraeRelay-v<ver>-setup-win-x64.exe`（Inno Setup 安装包）
+
+脚本会自动同步三处版本号：`pubspec.yaml`、`installer\installer.iss`、`windows\flutter\ephemeral\generated_config.cmake`（决定 exe 文件属性）。漏掉第三处时 exe 属性会停留在旧版本。
+
+安装包需要 Inno Setup：`winget install JRSoftware.InnoSetup`。
 
 ### 无完整 VS 工作负载时的手动构建
 
