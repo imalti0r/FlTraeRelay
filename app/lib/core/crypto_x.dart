@@ -1,6 +1,7 @@
 // crypto_x.dart - 加密与文本原语：sha512、AES-128-CBC（tc 格式）、UUID、
 // 快照增量、UTF-8 安全截断。对应 C++ common/Crypto.cpp 与 Upstream.cpp 的工具函数。
 
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -12,6 +13,36 @@ Uint8List sha512Bytes(List<int> data) =>
     Uint8List.fromList(c.sha512.convert(data).bytes);
 
 String sha512Hex(List<int> data) => c.sha512.convert(data).toString();
+
+Uint8List sha256Bytes(List<int> data) =>
+    Uint8List.fromList(c.sha256.convert(data).bytes);
+
+/// 签到用的稳定设备 ID（对应 C++ crypto::checkinDeviceId）：
+/// sha256("TraeRelay-checkin-probe:" + userId) 前 8 字节作 uint64，
+/// 映射到 100000000000000 + value % 900000000000000。
+String checkinDeviceId(String userId) {
+  if (userId.isEmpty) throw StateError('Missing checkin user ID');
+  final digest = sha256Bytes(utf8.encode('TraeRelay-checkin-probe:$userId'));
+  var value = BigInt.zero;
+  for (var i = 0; i < 8; i++) {
+    value = (value << 8) | BigInt.from(digest[i]);
+  }
+  final modulus = BigInt.from(900000000000000);
+  final base = BigInt.from(100000000000000);
+  return (base + (value % modulus)).toString();
+}
+
+/// base64url（无填充），对应 C++ webLogin 的 b64url。
+String base64UrlNoPad(List<int> bytes) {
+  final s = base64Encode(bytes)
+      .replaceAll('+', '-')
+      .replaceAll('/', '_');
+  var end = s.length;
+  while (end > 0 && s[end - 1] == '=') {
+    end--;
+  }
+  return s.substring(0, end);
+}
 
 /// AES-128-CBC 解密 + PKCS7 去填充。失败返回 null。
 Uint8List? aes128CbcDecrypt(Uint8List key, Uint8List iv, Uint8List cipher) {

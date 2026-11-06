@@ -9,12 +9,15 @@ import 'package:http/http.dart' as http;
 
 import 'account_snapshot.dart';
 import 'auth.dart';
+import 'credentials.dart';
 import 'crypto_x.dart';
 import 'model_caps.dart';
 import 'model_catalog.dart';
+import 'saas.dart' as saas;
 import 'storage.dart';
 import 'token_refresh.dart';
 import 'upstream.dart';
+import 'web_login.dart';
 
 /// 一条使用记录（usage/usage-YYYYMMDD.jsonl 的一行）。
 class UsageRecord {
@@ -33,6 +36,7 @@ class UsageRecord {
     required this.merged,
     required this.ms,
     required this.ok,
+    this.enterprise = false,
     this.detail,
   });
 
@@ -50,6 +54,9 @@ class UsageRecord {
   final bool merged;
   final int ms;
   final bool ok;
+
+  /// 企业账号：额度是总额而非单次成本（对应 C++ UsageRecord::enterprise）。
+  final bool enterprise;
 
   /// 请求与响应详情（可选）：{ messages: [...], text, reasoning, toolCalls: [...] }
   final Map<String, dynamic>? detail;
@@ -70,6 +77,7 @@ class UsageRecord {
       'merged': merged,
       'ms': ms,
       'ok': ok,
+      'enterprise': enterprise,
     };
     // detail 大（含完整对话体），独立文件存放：detail.json/<ts>.json，
     // jsonl 里只放指针，避免主记录文件膨胀。
@@ -124,6 +132,18 @@ class AccountPool implements AccountProvider {
   final List<Account> _accounts = [];
   late AccountSnapshotStore _snapshots = AccountSnapshotStore(dataDir);
 
+  /// 凭据库（DPAPI 加密 + index.json）。
+  late CredentialStore credentials = CredentialStore(dataDir);
+
+  /// 网页登录会话。
+  late WebLogin webLogin = WebLogin();
+
+  /// 凭据来源（default = 本机 Trae 登录态，web = 网页登录）。
+  String credentialSource = 'default';
+
+  /// 企业额度刷新回调（由 UI 层注入，可选）。
+  void Function(Account account)? onEnterpriseUsageUpdated;
+
   int _rr = 0;
   int _maxConcurrentPerAccount = 2;
   int _minRequestIntervalMs = 0;
@@ -163,6 +183,25 @@ class AccountPool implements AccountProvider {
   void autoDiscover({bool force = false}) {
     if (_accounts.isNotEmpty && !force) return;
     if (force) _accounts.clear();
+
+    // 凭据库初始化（对应 C++ credentials::initialize）：读取 index.json，
+    // 恢复来源与活动账号；索引不存在时按默认目录发现并建索引。
+    credentials.initialize(onReplaceActive: _restoreActive);
+    credentialSource = credentials.source();
+
+    // 网页登录来源：账号全部来自凭据库（DPAPI 加密的 index + vault）。
+    if (credentialSource == 'web') {
+      _accounts.clear();
+      for (final row in credentials.rowsFor(const [])) {
+        try {
+          _accounts.add(credentials.loadById(row.id));
+        } catch (_) {
+          // 单条损坏不影响其余
+        }
+      }
+      return;
+    }
+
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final merged = <String, Account>{};
 
@@ -222,7 +261,18 @@ class AccountPool implements AccountProvider {
     _accounts
       ..clear()
       ..addAll(merged.values);
+
+    // 默认目录来源：把发现到的账号写入凭据库索引（对应 discover + add）。
+    if (credentialSource == 'default' && _accounts.isNotEmpty) {
+      for (final acc in _accounts) {
+        credentials.add(acc, 'default', onReplaceActive: _restoreActive);
+      }
+    }
   }
+
+  /// 恢复活动账号（凭据库切换时调用）：替换池中账号。
+  bool _restoreActive(Account? account, void Function() commit) =>
+      replaceActive(account, commit);
 
   String _nicknameFor(String userId) =>
       'Trae-${userId.length > 4 ? userId.substring(userId.length - 4) : userId}';
@@ -368,8 +418,38 @@ class AccountPool implements AccountProvider {
   // ---------- 令牌 ----------
 
   Future<bool> _ensureFreshToken(Account acc) async {
+    if (acc.retired) return false;
+    // 凭据变更后先落盘（对应 C++ credentialDirty）。
+    if (acc.credentialDirty) {
+      if (!credentials.persist(acc)) return false;
+      acc.credentialDirty = false;
+    }
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     if (!needsRefresh(acc.auth, now)) {
+      return true;
+    }
+    // 企业账号：走 SaaS ExchangeToken + 身份校验。
+    if (acc.auth.isSaas) {
+      try {
+        await saas.refreshToken(acc.auth, client: _client);
+      } catch (_) {
+        return acc.auth.expiredTs > now;
+      }
+      acc.credentialDirty = true;
+      if (!credentials.persist(acc)) return false;
+      acc.credentialDirty = false;
+      return true;
+    }
+    // 网页登录凭据：走设备签名刷新。
+    if (acc.auth.devicePrivateBlob.isNotEmpty) {
+      try {
+        await webLogin.refresh(acc.auth);
+      } catch (_) {
+        return acc.auth.expiredTs > now;
+      }
+      acc.credentialDirty = true;
+      if (!credentials.persist(acc)) return false;
+      acc.credentialDirty = false;
       return true;
     }
     final rr = await exchangeToken(acc.auth);
@@ -377,6 +457,22 @@ class AccountPool implements AccountProvider {
       return acc.auth.expiredTs == 0 || acc.auth.expiredTs > now;
     }
     acc.auth = rr.auth!;
+    acc.credentialDirty = true;
+    if (!credentials.persist(acc)) return false;
+    acc.credentialDirty = false;
+    return true;
+  }
+
+  /// 用给定账号替换当前活动账号（对应 AccountPool::replaceActive）。
+  /// 有请求在进行时拒绝切换；[commit] 在替换前执行（用于先落盘索引）。
+  bool replaceActive(Account? account, [void Function()? commit]) {
+    if (_accounts.any((a) => a.active > 0)) return false;
+    commit?.call();
+    for (final a in _accounts) {
+      if (a != account) a.retired = true;
+    }
+    _accounts.clear();
+    if (account != null) _accounts.add(account);
     return true;
   }
 
@@ -483,6 +579,20 @@ class AccountPool implements AccountProvider {
     var anyOk = false;
     for (final a in targets) {
       if (!await _ensureFreshToken(a)) continue;
+      // 企业账号：额度走 SaaS 接口，个人积分恒为未知。
+      if (a.auth.isSaas) {
+        try {
+          await saas.refreshUsage(a, client: _client);
+          anyOk = true;
+          onEnterpriseUsageUpdated?.call(a);
+        } catch (e) {
+          a.enterpriseUsage = {
+            ...a.enterpriseUsage,
+            'error': e is StateError ? e.message : '$e',
+          };
+        }
+        continue;
+      }
       await refreshPayIdentity(a);
       final host = _apiHost(a);
       // 使用记录口径：此刻余额即"补查前余额"
@@ -499,6 +609,8 @@ class AccountPool implements AccountProvider {
         if (!_findUsageSummaryDeep(j, out)) continue;
         a.credits = out.first;
         a.creditsFresh = true;
+        a.creditsUpdated += 1;
+        a.creditsCheckedAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         anyOk = true;
         _settlePending(a, beforeCredits, out.first);
       } catch (_) {}
@@ -548,6 +660,28 @@ class AccountPool implements AccountProvider {
   void usageRecordPending(
       Account acc, ModelCaps model, String endpoint, int input, int output, int cache, int ms,
       [Map<String, dynamic>? detail]) {
+    // 企业账号：额度是总额而非单次成本，直接按"无积分"落账（对齐上游 v0.17）。
+    if (acc.auth.isSaas) {
+      _usageAppend(UsageRecord(
+        ts: DateTime.now(),
+        account: acc.nickname,
+        model: model.configName,
+        endpoint: endpoint,
+        input: input,
+        output: output,
+        cache: cache,
+        creditsBefore: 0,
+        creditsAfter: 0,
+        creditsDelta: 0,
+        creditsKnown: false,
+        enterprise: true,
+        merged: false,
+        ms: ms,
+        ok: true,
+        detail: detail,
+      ));
+      return;
+    }
     _usagePending.add(_UsagePending(acc, model.configName, endpoint, input, output, cache, ms, detail));
     // 延迟兜底：10 秒内没有积分回填就先按未知落账，避免记录悬挂
     Future<void>.delayed(const Duration(seconds: 10), () {
@@ -703,6 +837,7 @@ class AccountPool implements AccountProvider {
       merged: j['merged'] == true,
       ms: (j['ms'] as num?)?.toInt() ?? 0,
       ok: j['ok'] != false,
+      enterprise: j['enterprise'] == true,
     )..detailFile = (j['detail'] ?? '').toString();
   }
 
@@ -738,10 +873,40 @@ class AccountPool implements AccountProvider {
 
   // ---------- 签到 ----------
 
+  /// 签到标记深搜（对齐上游 v0.18 语义）：
+  /// checked_in / did_checked_in / didCheckedIn 任一为真即已签到，
+  /// 避免 did_checked_in=false 覆盖 checked_in=true 后重复领取。
   static bool _findCheckinFlagDeep(dynamic j, [int depth = 0]) {
     if (depth > 8) return false;
     if (j is Map) {
-      for (final key in ['did_checked_in', 'didCheckedIn', 'checked_in_today', 'has_checked_in']) {
+      var found = false;
+      for (final key in ['checked_in', 'did_checked_in', 'didCheckedIn']) {
+        final v = j[key];
+        bool? parsed;
+        if (v is bool) parsed = v;
+        if (v is num) parsed = v != 0;
+        if (v is String) {
+          final p = v.toLowerCase();
+          if (p == 'true' || p == '1') parsed = true;
+          if (p == 'false' || p == '0') parsed = false;
+        }
+        if (parsed != null) {
+          found = true;
+          if (parsed) return true;
+        }
+      }
+      if (found) return false;
+      for (final key in [
+        'already_checked_in',
+        'is_checked_in',
+        'has_checked_in',
+        'isCheckIn',
+        'checkedIn',
+        'claimed',
+        'alreadyClaimed',
+        'checkin_status',
+        'checkinStatus',
+      ]) {
         final v = j[key];
         if (v is bool) return v;
         if (v is num) return v != 0;
@@ -751,13 +916,12 @@ class AccountPool implements AccountProvider {
           if (p == 'false' || p == '0') return false;
         }
       }
-      final checked = j['checked_in'];
-      if (checked is bool) return checked;
       for (final v in j.values) {
         if (v is Map || v is List) {
           if (_findCheckinFlagDeep(v, depth + 1)) return true;
         }
       }
+      return false;
     } else if (j is List) {
       for (final v in j) {
         if (v is Map || v is List) {
@@ -795,60 +959,102 @@ class AccountPool implements AccountProvider {
     return null;
   }
 
-  /// 手动签到。返回 0=成功、1=今日已签、-1=失败。
+  /// 手动签到（对齐上游 v0.18 四态语义）。
+  /// 返回 0=到账已确认、1=今日已签到、-1=失败、-2=设备已签到、-3=到账待确认。
   Future<int> doCheckin(Account acc) async {
+    if (acc.auth.isSaas || acc.auth.userId.isEmpty) return -1;
     if (!await _ensureFreshToken(acc)) return -1;
-    final host = _apiHost(acc);
-    final hdr = _ideHeadersFor(acc);
-    final request = jsonEncode({'req_source': acc.editionId == 'work' ? 2 : 1});
-    try {
-      final st = await _client
-          .post(Uri.parse('$host/trae/api/v2/ug/checkin_credits/status'), headers: hdr, body: request)
-          .timeout(const Duration(seconds: 15));
-      if (st.statusCode != 200) return -1;
-      final j = jsonDecode(utf8.decode(st.bodyBytes));
-      if (_findCheckinFlagDeep(j)) return 1;
-      final statusCode = _findCodeDeep(j);
-      if (statusCode == 9095) return 1;
-    } catch (_) {
-      return -1;
+    final host = acc.auth.host.isEmpty ? 'https://api.trae.cn' : acc.auth.host;
+    final hdr = Map<String, String>.from(_ideHeadersFor(acc));
+    // 网页登录账号：签到头用稳定设备 ID（对齐上游 v0.18）。
+    if (acc.auth.devicePrivateBlob.isNotEmpty) {
+      hdr['x-device-id'] = checkinDeviceId(acc.auth.userId);
     }
+    final request = jsonEncode({'req_source': acc.editionId == 'work' ? 2 : 1});
 
-    // 9074 是签到活动并发限流，同一请求换时段即可成功 → 退避重试
-    const retries = [15, 30, 45, 60, 60];
-    for (var attempt = 0;; attempt++) {
+    Future<Map<String, dynamic>?> post(String path) async {
       try {
-        final cl = await _client
-            .post(Uri.parse('$host/trae/api/v2/ug/checkin_credits/claim'), headers: hdr, body: request)
+        final r = await _client
+            .post(Uri.parse('$host$path'),
+                headers: {...hdr, 'x-request-id': genUuid()},
+                body: request)
             .timeout(const Duration(seconds: 15));
-        if (cl.statusCode != 200) return -1;
-        final body = utf8.decode(cl.bodyBytes, allowMalformed: true);
-        Map<String, dynamic>? j;
-        try {
-          final decoded = jsonDecode(body);
-          if (decoded is Map<String, dynamic>) j = decoded;
-        } catch (_) {}
-        final code = j == null ? null : _findCodeDeep(j);
-        if (j != null && code == 9074 && attempt < retries.length) {
-          await Future<void>.delayed(Duration(seconds: retries[attempt]));
-          continue;
-        }
-        final already = code == 9095;
-        final flag = j != null && _findCheckinFlagDeep(j);
-        final success = j != null && (code == null || code == 0);
-        if (flag || success) {
-          await refreshCredits(acc);
-          return 0;
-        }
-        if (already) return 1;
-        return -1;
+        if (r.statusCode != 200) return null;
+        final decoded = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+        return decoded is Map ? decoded.map((k, v) => MapEntry(k.toString(), v)) : null;
       } catch (_) {
-        return -1;
+        return null;
       }
     }
+
+    /// 响应状态判定：1=已签、2=可签、-1=失败、-2=设备已签。
+    int state(Map<String, dynamic> response) {
+      final code = _findCodeDeep(response);
+      if (code != null && code != 0) return code == 9095 ? -2 : -1;
+      final checked = _findCheckinFlagDeep(response);
+      if (!checked) return 2;
+      final accountFlag = response['checked_in'];
+      if (accountFlag is bool && !accountFlag) return -2;
+      return 1;
+    }
+
+    final status = await post('/trae/api/v2/ug/checkin_credits/status');
+    if (status == null) return -1;
+    final initial = state(status);
+    if (initial != 2) {
+      if (initial == 1) await refreshCredits(acc);
+      return initial;
+    }
+
+    // 用总额确认到账（并发聊天期间余额会变）。
+    Future<double?> total() async {
+      try {
+        final r = await _client
+            .post(Uri.parse('$host/trae/api/v2/pay/ide_user_ent_usage'),
+                headers: {...hdr, 'x-request-id': genUuid()},
+                body: jsonEncode({'require_usage': true, 'req_source': 0}))
+            .timeout(const Duration(seconds: 15));
+        if (r.statusCode != 200) return null;
+        final decoded = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+        if (decoded is! Map) return null;
+        final code = _findCodeDeep(decoded);
+        if (code != null && code != 0) return null;
+        final summary = decoded['usage_summary'];
+        if (summary is! Map) return null;
+        final amount = summary['total_amount'];
+        return amount is num ? amount.toDouble() : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final before = await total();
+    final claim = await post('/trae/api/v2/ug/checkin_credits/claim');
+    if (claim == null) {
+      // 超时可能发生在 claim 成功之后，不要盲目重放。
+      final again = await post('/trae/api/v2/ug/checkin_credits/status');
+      if (again != null && state(again) == 1) {
+        await refreshCredits(acc);
+        return -3;
+      }
+      return -1;
+    }
+    final code = _findCodeDeep(claim);
+    if (code != null && code != 0) return code == 9095 ? -2 : -1;
+    if (code == null) return -3;
+
+    final statusResp = await post('/trae/api/v2/ug/checkin_credits/status');
+    final confirmed = statusResp != null && state(statusResp) == 1;
+    final after = await total();
+    await refreshCredits(acc);
+    if (confirmed && before != null && after != null && after > before) {
+      return 0;
+    }
+    return -3;
   }
 
-  /// 自动签到调度：每小时 tick，本地时间到点当日未签则执行。
+  /// 自动签到调度（对齐上游 v0.18）：到点后按凭据逐个处理已开启的账号，
+  /// 不要求它们是当前启用账号；成功记录落盘，重启不重复领取。
   void _scheduleCheckin() {
     _checkinTimer?.cancel();
     _checkinTimer = Timer.periodic(const Duration(minutes: 5), (_) async {
@@ -858,12 +1064,32 @@ class AccountPool implements AccountProvider {
       if (now.hour * 60 + now.minute < _checkinHour * 60 + _checkinMinute) return;
       if (_lastCheckinDay == today) return;
       _lastCheckinDay = today;
-      for (final acc in _accounts) {
-        await doCheckin(acc);
+      final day = CredentialStore.checkinDay();
+      if (!credentials.hasDueCheckin(day, DateTime.now().millisecondsSinceEpoch ~/ 1000)) {
+        return;
       }
+      await credentials.runAutoCheckins(
+        shouldStop: () => false,
+        loadById: credentials.loadById,
+        activeById: _activeById,
+        doCheckin: doCheckin,
+        refreshCredits: refreshCredits,
+        webLogin: webLogin,
+      );
       await refreshCredits();
     });
   }
+
+  /// 按凭据 id 找当前活动账号实例（避免重复 refresh token 轮换）。
+  Account? _activeById(String id) {
+    for (final a in _accounts) {
+      if (a.auth.credentialId == id) return a;
+    }
+    return null;
+  }
+
+  /// 账号是否为企业 SaaS。
+  static bool isEnterpriseAccount(Account a) => a.auth.isSaas;
 
   /// 服务关闭时的清理（延时兜底的定时器随 isolate 退出自动回收）。
   void dispose() {

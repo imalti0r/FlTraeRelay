@@ -208,7 +208,9 @@ class _OverviewPageState extends State<OverviewPage> {
                       ),
                       const SizedBox(width: 10),
                       Text(
-                        '积分 ${a.credits.toStringAsFixed(2)}',
+                        a.enterprise
+                            ? (a.enterpriseSummary.isEmpty ? '额度 --' : a.enterpriseSummary)
+                            : '积分 ${a.credits.toStringAsFixed(2)}',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: theme.colorScheme.primary,
                           fontWeight: FontWeight.w600,

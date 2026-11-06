@@ -123,7 +123,11 @@ class RelayServer {
               'nickname': a.nickname,
               'edition': a.editionId,
               'userId': a.auth.userId,
-              'credits': a.credits,
+              // 企业账号没有个人积分（对应上游 Facade 改动）。
+              'credits': a.auth.isSaas ? null : a.credits,
+              'accountType': a.auth.isSaas ? 'saas' : 'personal',
+              if (a.auth.isSaas) 'tenantName': a.auth.tenantName,
+              if (a.auth.isSaas) 'enterpriseUsage': a.enterpriseUsage,
               'active': a.active,
               'lastUsed': a.lastUsedTs,
               'expiredTs': a.expiredTs,

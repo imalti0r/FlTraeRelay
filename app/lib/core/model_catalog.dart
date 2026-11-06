@@ -380,6 +380,14 @@ class ModelCatalog {
     _tick();
   }
 
+  /// 账号切换后强制重新拉取（对应 C++ ModelCatalog::requestRefresh）。
+  void requestRefresh() {
+    _cache.clear();
+    _cacheErr = '';
+    _attempted = false;
+    _tick();
+  }
+
   void _tick() {
     _timer?.cancel();
     _refresh().then((ok) {
@@ -421,6 +429,10 @@ class ModelCatalog {
     // 版本头为空时上游会返回裁剪目录，必须带兜底值（与 C++ 行为一致）
     final ver = (version?.$1 ?? '').isEmpty ? '3.3.102' : version!.$1;
     final code = (version?.$2 ?? '').isEmpty ? '20260916' : version!.$2;
+    // 企业账号走自己的 host（对齐上游 v0.17）。
+    final host = acc.auth.isSaas && acc.auth.host.isNotEmpty
+        ? acc.auth.host
+        : 'https://trae-api-cn.mchost.guru';
     final merged = <ModelCaps>[];
     final primaryVisibleNames = <String>[];
     var primaryCatalogOk = false;
@@ -440,7 +452,7 @@ class ModelCatalog {
       try {
         final resp = await _client
             .post(
-              Uri.parse('https://trae-api-cn.mchost.guru/api/ide/v1/get_detail_param'),
+              Uri.parse('$host/api/ide/v1/get_detail_param'),
               headers: ideHeaders(acc, ver, code),
               body: body,
             )

@@ -29,7 +29,7 @@ class _UsagePageState extends State<UsagePage> {
     var credits = 0.0;
     for (final r in records) {
       tokens += r.tokens;
-      if (r.creditsKnown) credits += r.creditsDelta;
+      if (r.creditsKnown && !r.enterprise) credits += r.creditsDelta;
     }
     // 分页展示：统计卡吃全量数据，列表只渲染当前页。
     final totalPages = records.isEmpty ? 1 : (records.length + _pageSize - 1) ~/ _pageSize;
@@ -237,7 +237,7 @@ class _UsagePageState extends State<UsagePage> {
                 SizedBox(
                   width: 92,
                   child: Text(
-                    r.creditsKnown ? '-${r.creditsDelta.toStringAsFixed(2)}' : '--',
+                    r.creditsText,
                     textAlign: TextAlign.right,
                     style: theme.textTheme.bodyMedium,
                   ),
@@ -322,7 +322,7 @@ class _UsagePageState extends State<UsagePage> {
             ),
             const SizedBox(height: 4),
             Text(
-              '积分 ${r.creditsKnown ? '-${r.creditsDelta.toStringAsFixed(2)}' : '--'}'
+              '积分 ${r.creditsText}'
               ' · 耗时 ${_secondsLabel(r.ms)}',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),

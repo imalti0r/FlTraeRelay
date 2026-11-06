@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 
 import '../core/account_pool.dart';
 import '../core/auth.dart' show Account;
+import '../core/credentials.dart' show CredentialRow, CredentialStore;
 import '../core/model_catalog.dart';
 import '../core/relay_server.dart';
 import '../core/storage.dart' show detectIdeVersion;
@@ -29,7 +30,10 @@ class AccountView {
         credits = a.credits,
         active = a.active,
         expiredTs = a.expiredTs,
-        id = a.id;
+        id = a.id,
+        enterprise = a.auth.isSaas,
+        tenantName = a.auth.tenantName,
+        enterpriseUsage = a.enterpriseUsage;
   final String nickname;
   final String edition;
   final double credits;
@@ -37,11 +41,71 @@ class AccountView {
   final int expiredTs;
   final String id;
   final bool disabled;
+  final bool enterprise;
+  final String tenantName;
+  final Map<String, dynamic> enterpriseUsage;
   bool get busy => active > 0;
+
+  /// 企业额度概览文案（个人账号返回空）。
+  String get enterpriseSummary {
+    if (!enterprise) return '';
+    final quota = enterpriseUsage['planQuota'];
+    if ((enterpriseUsage['error'] ?? '').toString().isNotEmpty) return '额度刷新失败';
+    if (quota is num) return '套餐 ¥${quota.toStringAsFixed(2)}';
+    return '额度未查询';
+  }
 
   /// 到期时间（未知返回 null）。
   DateTime? get expiredDate =>
       expiredTs == 0 ? null : DateTime.fromMillisecondsSinceEpoch(expiredTs * 1000);
+}
+
+/// 凭据管理视图模型（对应 C++ CredentialRow）。
+class CredentialView {
+  CredentialView.from(CredentialRow r)
+      : id = r.id,
+        name = r.name,
+        source = r.source,
+        credits = r.credits,
+        enabled = r.enabled,
+        enterprise = r.enterprise,
+        autoCheckin = r.autoCheckin,
+        checkinDay = r.checkinDay,
+        checkinResult = r.checkinResult,
+        tenantName = r.tenantName,
+        creditError = r.creditError,
+        enterpriseUsage = r.enterpriseUsage;
+  final String id;
+  final String name;
+  final String source;
+  final double credits;
+  final bool enabled;
+  final bool enterprise;
+  final bool autoCheckin;
+  final int checkinDay;
+  final int checkinResult;
+  final String tenantName;
+  final String creditError;
+  final Map<String, dynamic> enterpriseUsage;
+
+  /// 今日签到状态文案（0=到账已确认 1=已签到 -1=失败 -2=设备已签到 -3=待确认）。
+  String checkinText(int today) {
+    if (checkinDay != today) return '';
+    switch (checkinResult) {
+      case 0:
+        return '今日签到已到账';
+      case 1:
+        return '今日已签到';
+      case -2:
+        return '设备今日已签到';
+      case -3:
+        return '签到已受理，到账待确认';
+      case -1:
+        return '签到失败';
+      default:
+        return '';
+    }
+  }
 }
 
 class UsageRow {
@@ -54,6 +118,7 @@ class UsageRow {
         output = r.output,
         creditsDelta = r.creditsDelta,
         creditsKnown = r.creditsKnown,
+        enterprise = r.enterprise,
         ms = r.ms,
         ok = r.ok,
         _source = r;
@@ -66,9 +131,16 @@ class UsageRow {
   final int output;
   final double creditsDelta;
   final bool creditsKnown;
+  final bool enterprise;
   final int ms;
   final bool ok;
   int get tokens => input + output;
+
+  /// 积分列文案：企业账号额度是总额，单次消耗显示 "—"（对齐上游 v0.17）。
+  String get creditsText {
+    if (enterprise) return '—';
+    return creditsKnown ? '-${creditsDelta.toStringAsFixed(2)}' : '--';
+  }
 }
 
 class ModelCatalogView {
@@ -501,11 +573,157 @@ class AppState extends ChangeNotifier {
     ];
   }
 
+  // ---------- 凭据管理（对应 C++ credentials 命名空间） ----------
+
+  CredentialStore? get credentialStore => _pool?.credentials;
+
+  /// 凭据来源：default（本机 Trae 登录态） / web（网页登录）。
+  String get credentialSource => _pool?.credentials.source() ?? 'default';
+
+  /// 当前来源的凭据行。
+  List<CredentialView> get credentialViews {
+    final pool = _pool;
+    if (pool == null) return const [];
+    return [for (final r in pool.credentials.rowsFor(pool.accounts)) CredentialView.from(r)];
+  }
+
+  /// 网页登录提示文案。
+  String get webLoginMessage => _pool?.webLogin.message ?? '';
+
+  bool get webLoginBusy => _pool?.webLogin.busy ?? false;
+
+  bool get credentialsBusy => _pool?.credentials.busy ?? false;
+
+  /// 切换凭据来源。
+  Future<bool> setCredentialSource(String src) async {
+    final pool = _pool;
+    if (pool == null) return false;
+    final ok = pool.credentials.setSource(src, onReplaceActive: pool.replaceActive);
+    if (ok) {
+      pool.credentialSource = src;
+      pool.autoDiscover(force: true);
+      _catalog?.requestRefresh();
+      refreshOnce();
+    } else {
+      notice = pool.credentials.notice;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  /// 启用某个凭据。
+  Future<bool> enableCredential(String id) async {
+    final pool = _pool;
+    if (pool == null) return false;
+    final ok = pool.credentials.enable(id, onReplaceActive: pool.replaceActive);
+    if (ok) {
+      pool.autoDiscover(force: true);
+      _catalog?.requestRefresh();
+      await refreshCreditsAll();
+    } else {
+      notice = pool.credentials.notice;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  /// 删除凭据。
+  Future<bool> removeCredential(String id) async {
+    final pool = _pool;
+    if (pool == null) return false;
+    final ok = pool.credentials.remove(id, onReplaceActive: pool.replaceActive);
+    if (ok) {
+      pool.autoDiscover(force: true);
+      refreshOnce();
+    } else {
+      notice = pool.credentials.notice;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  /// 重命名凭据。
+  Future<bool> renameCredential(String id, String name) async {
+    final pool = _pool;
+    if (pool == null) return false;
+    final ok = pool.credentials.rename(id, name);
+    if (!ok) {
+      notice = pool.credentials.notice;
+      notifyListeners();
+    } else {
+      refreshOnce();
+    }
+    return ok;
+  }
+
+  /// 设置逐账号自动签到开关。
+  Future<bool> setCredentialAutoCheckin(String id, bool enabled) async {
+    final pool = _pool;
+    if (pool == null) return false;
+    final ok = pool.credentials.setAutoCheckin(id, enabled, loadById: pool.credentials.loadById);
+    if (!ok) {
+      notice = pool.credentials.notice;
+    }
+    notifyListeners();
+    return ok;
+  }
+
+  /// 开始网页登录（需先把来源切到 web）。
+  Future<bool> startWebLogin() async {
+    final pool = _pool;
+    if (pool == null) return false;
+    if (pool.credentials.source() != 'web') {
+      final switched = await setCredentialSource('web');
+      if (!switched) return false;
+    }
+    final err = await pool.credentials.startLogin(
+      (account) async {
+        final ok = pool.credentials.add(account, 'web', onReplaceActive: pool.replaceActive);
+        return ok ? '' : (pool.credentials.notice.isEmpty ? '保存凭据失败' : pool.credentials.notice);
+      },
+      pool.webLogin,
+    );
+    if (err.isNotEmpty) {
+      notice = err;
+      notifyListeners();
+      return false;
+    }
+    notifyListeners();
+    return true;
+  }
+
+  /// 停止网页登录。
+  void stopWebLogin() {
+    _pool?.credentials.stopLogin(_pool!.webLogin);
+    notifyListeners();
+  }
+
+  /// 批量刷新全部凭据的积分/额度。
+  Future<void> refreshAllCredentials() async {
+    final pool = _pool;
+    if (pool == null) return;
+    await pool.credentials.refreshAll(
+      list: () => pool.credentials.rowsFor(pool.accounts),
+      refreshCredits: (a) => pool.refreshCredits(a),
+      loadById: pool.credentials.loadById,
+      activeById: (id) {
+        for (final a in pool.accounts) {
+          if (a.auth.credentialId == id) return a;
+        }
+        return null;
+      },
+    );
+    refreshOnce();
+  }
+
+  /// 全账号签到：返回 true 表示至少一个账号签到成功/已签到。
+  /// 企业账号不参与个人签到（对齐上游 v0.18）。
   Future<bool> checkinAll() async {
     final pool = _pool;
     if (pool == null) return false;
     var anyOk = false;
     for (final acc in pool.accounts) {
+      if (acc.auth.isSaas) continue;
       final r = await pool.doCheckin(acc);
       if (r >= 0) anyOk = true;
     }

@@ -255,19 +255,9 @@ class SseParser {
 
 /// solo 通道：流式请求上游并解析事件流。返回 UpResult；事件通过 [sink] 下发。
 /// [onUsageEvent] 收到 token_usage / notify_usage 事件（供积分回填）。
-Future<UpResult> upstreamSolo(
-  UpRequest req,
-  Account acc,
-  ModelCaps caps, {
-  required UpSink sink,
-  required UsageListener onUsageEvent,
-  required String ideVersion,
-  required String ideVersionCode,
-  required http.Client client,
-}) async {
-  final r = UpResult();
-  final configName = caps.configName.isEmpty ? req.model : caps.configName;
-
+/// 把请求消息转成上游 llm_utils_chat 的 messages（对应 C++ soloMessages）。
+/// 只转换本次上行消息，不修改原始消息。
+List<Map<String, dynamic>> soloMessages(List<ChatMessage> input) {
   final messages = <Map<String, dynamic>>[];
   // 工具结果里的图片：llm_utils_chat 不向模型传递 tool.content 中的图片，
   // 需拆成独立的用户图片消息承载（对齐上游 v0.21）。
@@ -280,7 +270,7 @@ Future<UpResult> upstreamSolo(
     pendingImages.clear();
   }
 
-  for (final m in req.messages) {
+  for (final m in input) {
     final role = m.role == 'developer' ? 'system' : m.role;
     // 同一轮并行工具的结果全部发完，再补图片，保持调用/结果连续配对。
     if (role != 'tool') flushImages();
@@ -353,8 +343,32 @@ Future<UpResult> upstreamSolo(
       ],
     });
   }
+  return messages;
+}
+
+/// solo 通道：流式请求上游并解析事件流。返回 UpResult；事件通过 [sink] 下发。
+/// [onUsageEvent] 收到 token_usage / notify_usage 事件（供积分回填）。
+Future<UpResult> upstreamSolo(
+  UpRequest req,
+  Account acc,
+  ModelCaps caps, {
+  required UpSink sink,
+  required UsageListener onUsageEvent,
+  required String ideVersion,
+  required String ideVersionCode,
+  required http.Client client,
+}) async {
+  final r = UpResult();
+  final configName = caps.configName.isEmpty ? req.model : caps.configName;
+  final messages = soloMessages(req.messages);
 
   final body = <String, dynamic>{'messages': messages};
+  // 每个请求使用独立会话，计费接口的会话汇总才能直接归属本次请求。
+  // 个人账号按请求隔离计费归属；企业账号保持原有双 UUID 行为（对齐上游 v0.19）。
+  final personalAccount = !acc.auth.isSaas;
+  final sessionId = genUuid();
+  body['session_id'] = sessionId;
+  body['conversation_id'] = personalAccount ? sessionId : genUuid();
   final ideChat = caps.ideChatCapable;
   final ideFunction = caps.ideFunction.isEmpty ? 'chat_v3' : caps.ideFunction;
   body['function'] = ideChat ? ideFunction : 'chat_v3';
@@ -391,9 +405,11 @@ Future<UpResult> upstreamSolo(
   }
 
   final headers = ideHeaders(acc, ideVersion, ideVersionCode, sse: true);
+  // 企业账号走自己的 host（对齐上游 v0.17）。
+  final host = acc.auth.isSaas && acc.auth.host.isNotEmpty ? acc.auth.host : kSoloHost;
   http.StreamedResponse resp;
   try {
-    final request = http.Request('POST', Uri.parse('$kSoloHost/api/agent/v3/llm_utils_chat'));
+    final request = http.Request('POST', Uri.parse('$host/api/agent/v3/llm_utils_chat'));
     request.headers.addAll(headers);
     request.body = jsonEncode(body);
     resp = await client.send(request).timeout(
@@ -665,7 +681,114 @@ Future<UpResult> upstreamSolo(
   }
   result.ok = true;
   result.model = configName;
+  // 会话缓存用量回填：落账可能晚于 done，最多查三次（对齐上游 v0.19）。
+  if (personalAccount) {
+    try {
+      await _enrichSessionCacheUsage(
+        sessionId: sessionId,
+        host: host,
+        headers: headers,
+        usage: result.usage,
+        client: client,
+      );
+    } catch (_) {
+      // 计费失败绝不升级成聊天失败
+    }
+  }
   return result;
+}
+
+bool _readUsageTokens(dynamic object, String key, List<int> out) {
+  if (object is! Map) return false;
+  final v = object[key];
+  if (v is! num || v < 0) return false;
+  out[0] = v.toInt();
+  return true;
+}
+
+/// 把会话计费汇总里的缓存命中写回 usage.prompt_tokens_details.cached_tokens。
+bool _applySessionCacheUsage(
+    Map<String, dynamic> response, String sessionId, Map<String, dynamic>? usage) {
+  if (usage == null) return false;
+  final session = response['user_usage_group_by_session'];
+  if (session is! Map || (session['session_id'] ?? '').toString() != sessionId) {
+    return false;
+  }
+  final extra = session['extra_info'];
+  if (extra is! Map) return false;
+  final input = [0], output = [0], cached = [0];
+  if (!_readUsageTokens(extra, 'input_token', input) ||
+      !_readUsageTokens(extra, 'output_token', output) ||
+      !_readUsageTokens(extra, 'cache_read_token', cached) ||
+      input[0] <= 0 ||
+      cached[0] > input[0]) {
+    return false;
+  }
+  final prompt = [0], completion = [0];
+  if (!_readUsageTokens(usage, 'prompt_tokens', prompt) ||
+      !_readUsageTokens(usage, 'completion_tokens', completion) ||
+      input[0] != prompt[0] ||
+      output[0] != completion[0]) {
+    return false;
+  }
+  var details = usage['prompt_tokens_details'];
+  final next = details is Map ? Map<String, dynamic>.from(details) : <String, dynamic>{};
+  next['cached_tokens'] = cached[0];
+  usage['prompt_tokens_details'] = next;
+  return true;
+}
+
+/// 查询 get_session_usage 回填缓存 Token（对齐上游 v0.19 的 enrichSessionCacheUsage）。
+Future<void> _enrichSessionCacheUsage({
+  required String sessionId,
+  required String host,
+  required Map<String, String> headers,
+  required Map<String, dynamic>? usage,
+  required http.Client client,
+}) async {
+  if (usage == null) return;
+  final deadline = DateTime.now().add(const Duration(milliseconds: 2500));
+  for (var i = 0; i < 3; i++) {
+    if (i > 0) {
+      final delay = Duration(milliseconds: 200 * i);
+      if (DateTime.now().add(delay).isAfter(deadline)) return;
+      await Future<void>.delayed(delay);
+    }
+    if (DateTime.now().isAfter(deadline)) return;
+    final hd = Map<String, String>.from(headers)
+      ..['Accept'] = 'application/json'
+      ..['x-request-id'] = genUuid();
+    http.Response response;
+    try {
+      response = await client
+          .post(Uri.parse('$host/api/v1/commercial/get_session_usage'),
+              headers: hd, body: jsonEncode({'session_id': sessionId}))
+          .timeout(const Duration(milliseconds: 800));
+    } catch (_) {
+      continue;
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      // 鉴权/参数失败不重试
+      if (response.statusCode >= 400 &&
+          response.statusCode < 500 &&
+          response.statusCode != 408 &&
+          response.statusCode != 429) {
+        return;
+      }
+      continue;
+    }
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
+    } catch (_) {
+      continue;
+    }
+    if (decoded is! Map) continue;
+    if (_applySessionCacheUsage(
+        decoded.map((k, v) => MapEntry(k.toString(), v)), sessionId, usage)) {
+      return;
+    }
+  }
 }
 
 class _NativeTool {

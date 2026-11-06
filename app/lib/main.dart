@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+import 'pages/credentials_page.dart';
 import 'pages/models_page.dart';
 import 'pages/overview.dart';
 import 'pages/settings_page.dart';
@@ -100,6 +101,7 @@ class _AppShellState extends State<AppShell> {
           0 => OverviewPage(app: app),
           1 => ModelsPage(app: app),
           2 => UsagePage(app: app),
+          3 => CredentialsPage(app: app),
           _ => SettingsPage(app: app),
         };
         page = KeyedSubtree(key: ValueKey(_index), child: page);
@@ -165,6 +167,11 @@ class _AppShellState extends State<AppShell> {
                     semanticLabel: '使用记录',
                   ),
                   GlassTab(
+                    icon: Icon(Icons.key_outlined),
+                    activeIcon: Icon(Icons.key),
+                    semanticLabel: '凭据管理',
+                  ),
+                  GlassTab(
                     icon: Icon(Icons.settings_outlined),
                     activeIcon: Icon(Icons.settings),
                     semanticLabel: '偏好设置',
@@ -184,6 +191,8 @@ class _AppShellState extends State<AppShell> {
                   setState(() => _index = 2),
               const SingleActivator(LogicalKeyboardKey.digit4, control: true): () =>
                   setState(() => _index = 3),
+              const SingleActivator(LogicalKeyboardKey.digit5, control: true): () =>
+                  setState(() => _index = 4),
             },
             child: Focus(
               autofocus: true,
