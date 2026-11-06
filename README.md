@@ -71,6 +71,33 @@ flutter build windows --release --no-tree-shake-icons
 
 安装包：安装 [Inno Setup](https://jrsoftware.org/isinfo.php) 后运行 `iscc dist_stage\installer.iss`。
 
+### 无完整 VS 工作负载时的手动构建
+
+本机若 `flutter build windows` 报 "Unable to find suitable Visual Studio toolchain"（VS 缺 C++ 工作负载或 Windows SDK 注册缺失），可绕过工具链检查直接构建：
+
+```powershell
+# 1. 生成 Dart AOT 产物（不检查 VS）
+$env:FLUTTER_ROOT='D:\DevEnv\flutter'
+$env:PROJECT_DIR=(Get-Location).Path
+& "$env:FLUTTER_ROOT\packages\flutter_tools\bin\tool_backend.bat" windows-x64 Release
+
+# 2. 用 MSBuild 编译原生部分（显式指定 SDK 与 MSVC 路径）
+powershell -File tool\build_native.ps1
+
+# 3. 复制 AOT 产物
+Copy-Item build\windows\app.so build\windows\x64\runner\Release\data\app.so -Force
+```
+
+## 逐字节对照验证
+
+`src/`、`include/` 保留上游 C++ 原版，可用于验证 Dart 重写是否与上游语义完全一致：
+
+```powershell
+powershell -File tool\verify_parity.ps1
+```
+
+该脚本会编译上游真实 C++（Crypto / Json / Saas / 签到状态机）作为基准，再与 Dart 实现逐字节比对。当前覆盖 112 项：`checkinDeviceId`、base64url、ECDSA-P256 签名与 DER 编码、DPAPI 双向互操作、`checkedHost`、企业额度文案、签到四态判定、凭据库落盘与加载、`soloMessages` 工具结果图片语义。
+
 ## 上游同步
 
 本仓库的 `src/`、`include/`、`CMakeLists.txt` 保留上游 C++ 原版（未被 Flutter 版使用，仅作对照与参照），可正常同步上游：
