@@ -130,7 +130,8 @@ class RelayConfig {
   int get logRetainDays => _int('logging', 'retainDays', 7);
   set logRetainDays(int v) => _section('logging')['retainDays'] = v;
 
-  String get baseUrl => 'http://${serviceHost == '0.0.0.0' ? '127.0.0.1' : serviceHost}:$servicePort';
+  /// 展示用端点：补齐 OpenAI 兼容路径 `/v1`（对齐上游 v0.16）。
+  String get baseUrl => 'http://${serviceHost == '0.0.0.0' ? '127.0.0.1' : serviceHost}:$servicePort/v1';
 
   // 易失字段：每次启动从本机 Trae 安装探测（对应 C++ 不写回的 upstream 段）
   String ideVersion = '';

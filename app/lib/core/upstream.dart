@@ -269,21 +269,66 @@ Future<UpResult> upstreamSolo(
   final configName = caps.configName.isEmpty ? req.model : caps.configName;
 
   final messages = <Map<String, dynamic>>[];
+  // 工具结果里的图片：llm_utils_chat 不向模型传递 tool.content 中的图片，
+  // 需拆成独立的用户图片消息承载（对齐上游 v0.21）。
+  final pendingImages = <Map<String, dynamic>>[];
+  final toolNames = <String, String>{};
+  void flushImages() {
+    for (final img in pendingImages) {
+      messages.add(img);
+    }
+    pendingImages.clear();
+  }
+
   for (final m in req.messages) {
     final role = m.role == 'developer' ? 'system' : m.role;
+    // 同一轮并行工具的结果全部发完，再补图片，保持调用/结果连续配对。
+    if (role != 'tool') flushImages();
     if (role == 'tool') {
+      final callId = m.toolCallId.isEmpty ? 'unknown' : m.toolCallId;
+      final content = _soloContent(m);
+      final text = <Map<String, dynamic>>[];
+      final images = <Map<String, dynamic>>[];
+      for (final part in content) {
+        if ((part['type']?.toString() ?? '') == 'image_url') {
+          images.add(part);
+        } else {
+          text.add(part);
+        }
+      }
+      if (images.isNotEmpty) {
+        // 明确其工具来源，避免被模型当作用户新指令。
+        final name = toolNames[m.toolCallId] ?? '';
+        final source = <String, dynamic>{
+          'tool_call_id': callId,
+          'tool_name': m.toolName.isNotEmpty ? m.toolName : name,
+        };
+        final label = _sanitize('Tool result image: ${jsonEncode(source)}');
+        pendingImages.add({
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': label},
+            ...images,
+          ],
+        });
+        if (text.isEmpty) {
+          text.add({'type': 'text', 'text': 'Images follow.'});
+        }
+      }
       messages.add({
         'role': 'tool',
-        'tool_call_id': m.toolCallId.isEmpty ? 'unknown' : m.toolCallId,
+        'tool_call_id': callId,
         if (m.toolName.isNotEmpty) 'name': m.toolName,
-        'content': _soloContent(m),
+        'content': text,
       });
       continue;
     }
     if (role == 'assistant' && m.toolCalls.isNotEmpty) {
+      toolNames.clear();
       final tcs = <Map<String, dynamic>>[];
       for (final tc in m.toolCalls) {
         if (tc.name.isEmpty) continue;
+        toolNames[tc.id] = tc.name;
         tcs.add({
           'id': tc.id.isEmpty ? 'call_${genUuid()}' : tc.id,
           'type': 'function',
@@ -299,6 +344,7 @@ Future<UpResult> upstreamSolo(
     if (content.isEmpty) continue;
     messages.add({'role': role, 'content': content});
   }
+  flushImages();
   if (messages.isEmpty) {
     messages.add({
       'role': 'user',
