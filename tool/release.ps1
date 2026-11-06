@@ -25,7 +25,7 @@ $app = Join-Path $root 'app'
 $stage = Join-Path $root 'dist_stage'
 $dist = Join-Path $stage 'FlTraeRelay'
 $release = Join-Path $app 'build\windows\x64\runner\Release'
-$iss = Join-Path $stage 'installer.iss'
+$iss = Join-Path $root 'installer\installer.iss'
 
 function Step($msg) { Write-Host "`n== $msg ==" -ForegroundColor Cyan }
 
@@ -143,9 +143,9 @@ if ($SkipInstaller) {
     throw '找不到 ISCC.exe。请安装 Inno Setup 6：winget install JRSoftware.InnoSetup'
   }
   Write-Host "ISCC: $iscc"
-  Push-Location $stage
+  Push-Location $root
   try {
-    & $iscc 'installer.iss'
+    & $iscc $iss
     if ($LASTEXITCODE -ne 0) { throw "ISCC 失败（退出码 $LASTEXITCODE）" }
   } finally { Pop-Location }
   $setup = Join-Path $stage "FlTraeRelay-v$Version-setup-win-x64.exe"
