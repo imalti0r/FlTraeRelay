@@ -1,5 +1,5 @@
 #define MyAppName "FlTraeRelay"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.5.1"
 
 [Setup]
 AppId={{8F6D4E2A-7C3B-4A5D-9E1F-2B3C4D5E6F70}
