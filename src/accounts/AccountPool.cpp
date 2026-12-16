@@ -273,7 +273,7 @@ static void refreshPayIdentity(Account* acc) {
     while (host.size() && host.back() == '/') host.pop_back();
     Json body = Json::object();
     body.set("trae_client", Json("IDE"));
-    body.set("device_id", Json(acc->deviceId.empty() ? acc->machineId : acc->deviceId));
+    body.set("device_id", Json(acc->deviceId));
     auto cfg = settings::get();
     auto resp = http::send("POST", host + "/trae/api/v2/pay/ide_user_pay_status",
                            ideHeaders(*acc, cfg->ideVersion, cfg->ideVersionCode, false),

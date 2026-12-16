@@ -12,6 +12,8 @@ http::Headers ideHeaders(const Account& acc, const std::string& ideVersion,
     std::lock_guard<std::recursive_mutex> lock(acc.refreshMtx);
     http::Headers h;
     h.set("Content-Type", "application/json");
+    // IDE 接口按客户端标识校验请求；通用 HTTP 层继续使用程序自身的 UA。
+    h.set("User-Agent", "TraeClient/TTNet");
     h.set("Authorization", "Cloud-IDE-JWT " + acc.auth.accessToken);
     h.set("X-Cloudide-Token", acc.auth.accessToken);
     h.set("X-Ide-Token", acc.auth.accessToken);
@@ -21,8 +23,7 @@ http::Headers ideHeaders(const Account& acc, const std::string& ideVersion,
     h.set("x-app-version", "default");
     // 官方客户端使用与当前 IDE 构建一致的版本码；旧的固定值会让模型接口返回旧目录。
     h.set("x-app-version-code", ideVersionCode);
-    h.set("x-device-id", acc.deviceId.empty() ? (acc.machineId.empty() ? "0" : acc.machineId)
-                                                   : acc.deviceId);
+    h.set("x-device-id", acc.deviceId);
     h.set("x-machine-id", acc.machineId.empty() ? "0" : acc.machineId);
     h.set("x-request-id", crypto::genUuid());
     h.set("x-ide-version", ideVersion);
