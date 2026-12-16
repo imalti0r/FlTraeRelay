@@ -17,6 +17,7 @@ Map<String, String> ideHeaders(Account acc, String ideVersion, String ideVersion
     {bool sse = false, String appId = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8'}) {
   return {
     'Content-Type': 'application/json',
+    'User-Agent': 'TraeClient/TTNet',
     'Authorization': 'Cloud-IDE-JWT ${acc.auth.accessToken}',
     'X-Cloudide-Token': acc.auth.accessToken,
     'X-Ide-Token': acc.auth.accessToken,
@@ -25,7 +26,7 @@ Map<String, String> ideHeaders(Account acc, String ideVersion, String ideVersion
     'x-app-id': appId,
     'x-app-version': 'default',
     'x-app-version-code': ideVersionCode,
-    'x-device-id': acc.deviceId.isEmpty ? (acc.machineId.isEmpty ? '0' : acc.machineId) : acc.deviceId,
+    'x-device-id': acc.deviceId,
     'x-machine-id': acc.machineId.isEmpty ? '0' : acc.machineId,
     'x-request-id': genUuid(),
     'x-ide-version': ideVersion,

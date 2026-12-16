@@ -31,12 +31,12 @@ Account makeAccount(String userId, {String token = 'tok-1'}) {
       ..clientId = 'ono9krqynydwx5')
     ..editionId = 'cn'
     ..machineId = 'machine-$userId'
-    ..deviceId = 'device-$userId'
+    ..deviceId = '123456'
     ..nickname = 'Trae-$userId';
   return a;
 }
 
-void main() {
+Future<void> main() async {
   final tmp = Directory.systemTemp.createTempSync('fltrae_store_test_');
   try {
     final store = CredentialStore(tmp.path);
@@ -46,7 +46,7 @@ void main() {
 
     // 2. 加入账号（DPAPI 加密落盘）
     final a1 = makeAccount('u1', token: 'tok-secret-1');
-    final ok1 = store.add(a1, 'default', onReplaceActive: (acc, commit) {
+    final ok1 = await store.add(a1, 'default', onReplaceActive: (acc, commit) {
       commit();
       return true;
     });
@@ -79,24 +79,24 @@ void main() {
     check('row 有 generation', (row['generation'] ?? '').toString().isNotEmpty);
 
     // 5. 加载回读（DPAPI 解密）
-    final loaded = store.loadById(row['id'] as String);
+    final loaded = await store.loadById(row['id'] as String);
     check('加载 userId 一致', loaded.auth.userId == 'u1', loaded.auth.userId);
     check('加载 token 一致', loaded.auth.accessToken == 'tok-secret-1', loaded.auth.accessToken);
     check('加载 refreshToken 一致', loaded.auth.refreshToken == 'rt-u1');
     check('加载 machineId 一致', loaded.machineId == 'machine-u1');
-    check('加载 deviceId 一致', loaded.deviceId == 'device-u1');
+    check('加载 deviceId 一致', loaded.deviceId == '123456');
     check('加载 expiredTs 一致', loaded.auth.expiredTs == 1893456000);
     check('加载 host 一致', loaded.auth.host == 'https://api.trae.cn');
 
     // 6. 指纹去重：同 userId 再 add 应更新而非新增
     final a1b = makeAccount('u1', token: 'tok-secret-2');
-    store.add(a1b, 'default', onReplaceActive: (acc, commit) {
+    await store.add(a1b, 'default', onReplaceActive: (acc, commit) {
       commit();
       return true;
     });
     final idx2 = jsonDecode(indexFile.readAsStringSync()) as Map<String, dynamic>;
     check('去重后仍 1 条', (idx2['rows'] as List).length == 1, '${(idx2['rows'] as List).length}');
-    final reloaded = store.loadById(row['id'] as String);
+    final reloaded = await store.loadById(row['id'] as String);
     check('去重后 token 已更新', reloaded.auth.accessToken == 'tok-secret-2', reloaded.auth.accessToken);
 
     // 7. 重命名
@@ -106,7 +106,7 @@ void main() {
 
     // 8. 第二账号 + 指纹不同
     final a2 = makeAccount('u2');
-    store.add(a2, 'default', onReplaceActive: (acc, commit) {
+    await store.add(a2, 'default', onReplaceActive: (acc, commit) {
       commit();
       return true;
     });
@@ -150,7 +150,7 @@ void main() {
       ..editionId = 'cn'
       ..nickname = '企业账号';
     check('isSaas 判定', entAcc.auth.isSaas);
-    final okEnt = store.add(entAcc, 'web', onReplaceActive: (acc, commit) {
+    final okEnt = await store.add(entAcc, 'web', onReplaceActive: (acc, commit) {
       commit();
       return true;
     });
@@ -163,14 +163,14 @@ void main() {
     check('企业行 tenantName 写入', entRow['tenantName'] == '某企业', '${entRow['tenantName']}');
 
     // 11. 企业账号加载后身份恢复
-    final entLoaded = store.loadById(entRow['id'] as String);
+    final entLoaded = await store.loadById(entRow['id'] as String);
     check('企业加载 isSaas', entLoaded.auth.isSaas);
     check('企业加载 tenantId', entLoaded.auth.tenantId == 'tenant-1');
     check('企业加载 host', entLoaded.auth.host == 'https://console.enterprise.trae.cn');
 
     // 12. 凭据标识校验（非法 id 必须拒绝）
     try {
-      store.loadById('../evil');
+      await store.loadById('../evil');
       check('非法 id 应抛异常', false);
     } catch (_) {
       _passes++;
@@ -183,7 +183,7 @@ void main() {
     check('非当日返回 2', store.savedCheckinResult(entRow['id'] as String, today - 1) == 2);
 
     // 14. 逐账号自动签到开关（企业账号必须拒绝）
-    final autoOk = store.setAutoCheckin(entRow['id'] as String, true, loadById: store.loadById);
+    final autoOk = store.setAutoCheckin(entRow['id'] as String, true);
     check('企业账号拒绝自动签到', !autoOk, store.notice);
 
     print('\n通过 $_passes 项，失败 $_failures 项');

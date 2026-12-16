@@ -335,7 +335,6 @@ class AppState extends ChangeNotifier {
       cfg.ideVersionCode = code;
 
       final pool = AccountPool(dataDir);
-      pool.autoDiscover();
       pool.updateSettings(
         maxConcurrentPerAccount: cfg.maxConcurrentPerAccount,
         minRequestIntervalMs: 0,
@@ -348,6 +347,8 @@ class AppState extends ChangeNotifier {
         disabledAccountIds: cfg.disabledAccounts.toSet(),
         deletedAccountIds: cfg.deletedAccounts.toSet(),
       );
+      await pool.autoDiscover();
+      if (pool.credentials.notice.isNotEmpty) notice = pool.credentials.notice;
       final catalog = ModelCatalog();
       catalog.bind(pool);
       final server = RelayServer(pool: pool, catalog: catalog, settings: _settingsFrom(cfg));
@@ -545,7 +546,7 @@ class AppState extends ChangeNotifier {
   /// 恢复已删除的账号（重新扫描登录态并入池，并同步停用表）。
   Future<void> restoreAccount(String id) async {
     config?.restoreAccount(id);
-    _pool?.autoDiscover(force: true);
+    await _pool?.autoDiscover(force: true);
     for (final d in config?.disabledAccounts ?? const <String>[]) {
       _pool?.disableAccount(d);
     }
@@ -601,7 +602,7 @@ class AppState extends ChangeNotifier {
     final ok = pool.credentials.setSource(src, onReplaceActive: pool.replaceActive);
     if (ok) {
       pool.credentialSource = src;
-      pool.autoDiscover(force: true);
+      await pool.autoDiscover(force: true);
       _catalog?.requestRefresh();
       refreshOnce();
     } else {
@@ -615,9 +616,9 @@ class AppState extends ChangeNotifier {
   Future<bool> enableCredential(String id) async {
     final pool = _pool;
     if (pool == null) return false;
-    final ok = pool.credentials.enable(id, onReplaceActive: pool.replaceActive);
+    final ok = await pool.credentials.enable(id, onReplaceActive: pool.replaceActive);
     if (ok) {
-      pool.autoDiscover(force: true);
+      await pool.autoDiscover(force: true);
       _catalog?.requestRefresh();
       await refreshCreditsAll();
     } else {
@@ -633,7 +634,7 @@ class AppState extends ChangeNotifier {
     if (pool == null) return false;
     final ok = pool.credentials.remove(id, onReplaceActive: pool.replaceActive);
     if (ok) {
-      pool.autoDiscover(force: true);
+      await pool.autoDiscover(force: true);
       refreshOnce();
     } else {
       notice = pool.credentials.notice;
@@ -660,7 +661,7 @@ class AppState extends ChangeNotifier {
   Future<bool> setCredentialAutoCheckin(String id, bool enabled) async {
     final pool = _pool;
     if (pool == null) return false;
-    final ok = pool.credentials.setAutoCheckin(id, enabled, loadById: pool.credentials.loadById);
+    final ok = pool.credentials.setAutoCheckin(id, enabled);
     if (!ok) {
       notice = pool.credentials.notice;
     }
@@ -678,7 +679,7 @@ class AppState extends ChangeNotifier {
     }
     final err = await pool.credentials.startLogin(
       (account) async {
-        final ok = pool.credentials.add(account, 'web', onReplaceActive: pool.replaceActive);
+        final ok = await pool.credentials.add(account, 'web', onReplaceActive: pool.replaceActive);
         return ok ? '' : (pool.credentials.notice.isEmpty ? '保存凭据失败' : pool.credentials.notice);
       },
       pool.webLogin,

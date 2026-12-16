@@ -180,13 +180,15 @@ class AccountPool implements AccountProvider {
   /// 1. 扫描当前客户端登录态（最新鲜），每个账号快照到 accounts/ 私有存储；
   /// 2. 加载全部快照——客户端切号后，历史账号从快照恢复，多账号共存；
   /// 3. 合并去重（按 userId），当前登录态覆盖同 userId 的旧快照。
-  void autoDiscover({bool force = false}) {
+  Future<void> autoDiscover({bool force = false}) async {
     if (_accounts.isNotEmpty && !force) return;
     if (force) _accounts.clear();
 
     // 凭据库初始化（对应 C++ credentials::initialize）：读取 index.json，
     // 恢复来源与活动账号；索引不存在时按默认目录发现并建索引。
-    credentials.initialize(onReplaceActive: _restoreActive);
+    credentials.initialize();
+    if (!credentials.healthy) return;
+    credentials.notice = '';
     credentialSource = credentials.source();
 
     // 网页登录来源：账号全部来自凭据库（DPAPI 加密的 index + vault）。
@@ -194,9 +196,11 @@ class AccountPool implements AccountProvider {
       _accounts.clear();
       for (final row in credentials.rowsFor(const [])) {
         try {
-          _accounts.add(credentials.loadById(row.id));
-        } catch (_) {
-          // 单条损坏不影响其余
+          final account = await credentials.loadById(row.id);
+          if (credentials.source() != 'web') return;
+          _accounts.add(account);
+        } catch (e) {
+          credentials.notice = e is StateError ? e.message : '$e';
         }
       }
       return;
@@ -214,12 +218,10 @@ class AccountPool implements AccountProvider {
         ..editionId = ed.id
         ..machineId = readMachineId(ed.userDir)
         ..deviceId = readAhaDeviceId(ed.userDir);
-      if (acc.deviceId.isEmpty) acc.deviceId = readDeviceId(ed.userDir);
       if (acc.machineId.isEmpty) {
         acc.machineId =
             sha512Hex(utf8.encode('${acc.auth.userId}${acc.auth.accessToken}')).substring(0, 32);
       }
-      if (acc.deviceId.isEmpty) acc.deviceId = acc.machineId;
       acc.nickname = _nicknameFor(acc.auth.userId);
       merged[acc.auth.userId] = acc;
       // 快照到私有存储（凭据与设备指纹齐全，切号后可恢复）
@@ -241,7 +243,7 @@ class AccountPool implements AccountProvider {
         ..machineId = snap.machineId.isEmpty
             ? sha512Hex(utf8.encode('${snap.auth.userId}${snap.auth.accessToken}')).substring(0, 32)
             : snap.machineId
-        ..deviceId = snap.deviceId.isEmpty ? snap.machineId : snap.deviceId
+        ..deviceId = snap.deviceId
         ..nickname = _nicknameFor(snap.userId);
       // 快照里的 token 可能已过期：标一下，acquire 前的 ensureFreshToken 会刷
       if (acc.auth.expiredTs != 0 && acc.auth.expiredTs < now) {
@@ -258,21 +260,23 @@ class AccountPool implements AccountProvider {
       }
     }
 
-    _accounts
-      ..clear()
-      ..addAll(merged.values);
-
-    // 默认目录来源：把发现到的账号写入凭据库索引（对应 discover + add）。
-    if (credentialSource == 'default' && _accounts.isNotEmpty) {
-      for (final acc in _accounts) {
-        credentials.add(acc, 'default', onReplaceActive: _restoreActive);
+    // 在临时列表上准备设备，避免 active 回调在遍历期间清空多账号池。
+    final ready = <Account>[];
+    for (final acc in merged.values) {
+      if (credentials.source() != 'default') return;
+      if (await credentials.add(acc, 'default', onReplaceActive: (_, commit) {
+        commit();
+        return true;
+      })) {
+        ready.add(acc);
       }
     }
+    if (credentials.source() == 'default') {
+      _accounts
+        ..clear()
+        ..addAll(ready);
+    }
   }
-
-  /// 恢复活动账号（凭据库切换时调用）：替换池中账号。
-  bool _restoreActive(Account? account, void Function() commit) =>
-      replaceActive(account, commit);
 
   String _nicknameFor(String userId) =>
       'Trae-${userId.length > 4 ? userId.substring(userId.length - 4) : userId}';
@@ -301,6 +305,7 @@ class AccountPool implements AccountProvider {
       ..clear()
       ..addAll(deletedAccountIds);
     _ideVersion = ideVersion;
+    credentials.device.ideVersion = ideVersion;
     _ideVersionCode = ideVersionCode;
     _checkinEnabled = checkinEnabled;
     _checkinHour = checkinHour;
@@ -495,7 +500,7 @@ class AccountPool implements AccountProvider {
     try {
       final resp = await _client
           .post(Uri.parse('${_apiHost(acc)}/trae/api/v2/pay/ide_user_pay_status'),
-              headers: _ideHeadersFor(acc), body: jsonEncode({'req_source': 0}))
+              headers: _ideHeadersFor(acc), body: jsonEncode({'trae_client': 'IDE', 'device_id': acc.deviceId}))
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
         acc.payIdentity = -1;

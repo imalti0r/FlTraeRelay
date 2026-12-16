@@ -16,6 +16,7 @@ import 'package:ffi/ffi.dart';
 
 import 'auth.dart';
 import 'crypto_x.dart';
+import 'request_device.dart';
 import 'saas.dart' as saas;
 import 'storage.dart' show parseExpiry;
 
@@ -129,7 +130,8 @@ class CredentialRow {
 
 /// 凭据库单例（对应 C++ credentials 命名空间）。
 class CredentialStore {
-  CredentialStore(this.baseDir);
+  CredentialStore(this.baseDir, {RequestDevice? device}) : device = device ?? RequestDevice();
+  final RequestDevice device;
 
   /// 数据目录（%APPDATA%\FlTraeRelay）。
   final String baseDir;
@@ -333,9 +335,8 @@ class CredentialStore {
 
   // ---------- 对外 API ----------
 
-  /// 初始化：读索引，恢复活动账号（对应 initialize）。
-  /// [onReplaceActive] 由账号池提供：用给定账号替换当前活动账号。
-  void initialize({required bool Function(Account? account, void Function() commit) onReplaceActive}) {
+  /// 先读取完整索引，由账号池逐个准备设备，单个账号失败不影响索引。
+  void initialize() {
     if (_initialized) return;
     _initialized = true;
     try {
@@ -356,10 +357,6 @@ class CredentialStore {
           throw StateError('凭据索引损坏，未加载账号');
         }
         _registry = j.map((k, v) => MapEntry(k.toString(), v));
-        final i = _find(_str(_registry, 'active'));
-        if (i >= 0 && _str(_rows[i], 'source') == src) {
-          onReplaceActive(_load(_rows[i]), () {});
-        }
       }
     } catch (e) {
       _healthy = false;
@@ -382,6 +379,7 @@ class CredentialStore {
     final src = source();
     for (final r in _rows) {
       if (_str(r, 'source') != src) continue;
+      final active = accounts.where((a) => a.auth.credentialId == _str(r, 'id')).firstOrNull;
       final v = CredentialRow()
         ..id = _str(r, 'id')
         ..name = _str(r, 'name')
@@ -395,11 +393,10 @@ class CredentialStore {
         ..credits = _double(r, 'credits', -1)
         ..creditTime = _int(r, 'creditTime')
         ..creditError = _str(r, 'creditError')
-        ..enabled = _str(_registry, 'active') == _str(r, 'id') && accounts.isNotEmpty;
+        ..enabled = _str(_registry, 'active') == _str(r, 'id') && active != null;
       final eu = r is Map ? r['enterpriseUsage'] : null;
       if (eu is Map) v.enterpriseUsage = eu.map((k, val) => MapEntry(k.toString(), val));
-      if (v.enabled) {
-        final active = accounts.first;
+      if (v.enabled && active != null) {
         v.enterprise = active.auth.isSaas;
         v.tenantName = active.auth.tenantName;
         v.enterpriseUsage = saas.usage(active);
@@ -415,8 +412,10 @@ class CredentialStore {
   }
 
   /// 加入/更新一个账号（对应 add）。
-  bool add(Account a, String src, {required bool Function(Account? account, void Function() commit) onReplaceActive}) {
+  Future<bool> add(Account a, String src, {required bool Function(Account? account, void Function() commit) onReplaceActive}) async {
     try {
+      if (!_healthy) return false;
+      final original = _registry;
       final next = Map<String, dynamic>.from(_registry);
       final rows = List<dynamic>.from(_rows);
       next['rows'] = rows;
@@ -433,6 +432,17 @@ class CredentialStore {
           ? Map<String, dynamic>.from(rows[existing] as Map)
           : <String, dynamic>{};
       final id = existing >= 0 ? _str(row, 'id') : genUuid();
+      if (!a.auth.isSaas) {
+        if (existing >= 0) {
+          final previous = _load(row);
+          a.auth.raw['requestDevice'] = previous.auth.raw['requestDevice'] ?? <String, dynamic>{};
+          if (src == 'default' && RequestDevice.validId(previous.deviceId)) {
+            a.deviceId = previous.deviceId;
+          }
+        }
+        await device.ensure(a, local: src == 'default');
+        if (!identical(original, _registry)) throw StateError('凭据已变更，请重试');
+      }
       a.auth.credentialId = id;
       a.auth.credentialGeneration = genUuid();
 
@@ -456,7 +466,6 @@ class CredentialStore {
         ..['credits'] = -1
         ..['creditTime'] = 0
         ..['creditError'] = '';
-      _writeAccount(a);
       if (!row.containsKey('autoCheckin')) {
         row['autoCheckin'] = _autoCheckinEnabled(row);
       }
@@ -467,8 +476,12 @@ class CredentialStore {
       }
 
       if (_str(_registry, 'active') == id) {
-        return onReplaceActive(a, () => _commit(next));
+        return onReplaceActive(a, () {
+          _writeAccount(a);
+          _commit(next);
+        });
       }
+      _writeAccount(a);
       _commit(next);
       return true;
     } catch (e) {
@@ -486,24 +499,26 @@ class CredentialStore {
   }
 
   /// 启用某个凭据（对应 enable）。
-  bool enable(String id, {required bool Function(Account? account, void Function() commit) onReplaceActive}) {
+  Future<bool> enable(String id, {required bool Function(Account? account, void Function() commit) onReplaceActive}) async {
     final i = _find(id);
     if (i < 0 || _str(_rows[i], 'source') != source()) {
       notice = '请选择当前来源中的账号';
       return false;
     }
-    return _switchTo(id, _registry, onReplaceActive: onReplaceActive);
+    try {
+      final src = source();
+      final account = await loadById(id);
+      if (source() != src) throw StateError('凭据来源已切换，请重试');
+      return _switchTo(id, Map.of(_registry), account: account, onReplaceActive: onReplaceActive);
+    } catch (e) {
+      notice = e is StateError ? e.message : '$e';
+      return false;
+    }
   }
 
   bool _switchTo(String id, Map<String, dynamic> next,
-      {required bool Function(Account? account, void Function() commit) onReplaceActive}) {
+      {Account? account, required bool Function(Account? account, void Function() commit) onReplaceActive}) {
     try {
-      Account? account;
-      if (id.isNotEmpty) {
-        final i = _find(id);
-        if (i < 0) throw StateError('凭据不存在');
-        account = _load(_rows[i]);
-      }
       next['active'] = id;
       if (!onReplaceActive(account, () => _commit(next))) {
         notice = '当前账号仍有请求，请等请求结束后再切换或删除';
@@ -588,7 +603,7 @@ class CredentialStore {
   Future<void> refreshAll({
     required List<CredentialRow> Function() list,
     required Future<void> Function(Account) refreshCredits,
-    required Account Function(String id) loadById,
+    required Future<Account> Function(String id) loadById,
     required Account? Function(String id) activeById,
   }) async {
     if (refreshing) return;
@@ -597,7 +612,7 @@ class CredentialStore {
       for (final r in list()) {
         final i = _find(r.id);
         if (i < 0) continue;
-        final a = activeById(r.id) ?? loadById(r.id);
+        final a = activeById(r.id) ?? await loadById(r.id);
         final before = a.creditsUpdated;
         await refreshCredits(a);
         final j = _find(r.id);
@@ -643,11 +658,11 @@ class CredentialStore {
   }
 
   /// 设置某账号的自动签到开关（对应 setAutoCheckin）。
-  bool setAutoCheckin(String id, bool enabled, {required Account Function(String id) loadById}) {
+  bool setAutoCheckin(String id, bool enabled) {
     try {
       final i = _find(id);
       if (i < 0) throw StateError('账号已删除');
-      final account = loadById(id);
+      final account = _load(_rows[i]);
       if (_str(_rows[i], 'source') != 'web' || account.auth.isSaas) {
         throw StateError('每日自动签到仅适用于网页登录的个人账号');
       }
@@ -705,7 +720,7 @@ class CredentialStore {
   /// 执行到期的自动签到（对应 runAutoCheckins）。
   Future<void> runAutoCheckins({
     required bool Function() shouldStop,
-    required Account Function(String id) loadById,
+    required Future<Account> Function(String id) loadById,
     required Account? Function(String id) activeById,
     required Future<int> Function(Account account) doCheckin,
     required Future<void> Function(Account account) refreshCredits,
@@ -730,7 +745,7 @@ class CredentialStore {
           if (i < 0 || !_checkinDue(_rows[i], today, DateTime.now().millisecondsSinceEpoch ~/ 1000)) {
             continue;
           }
-          final account = activeById(id) ?? loadById(id);
+          final account = activeById(id) ?? await loadById(id);
           if (account.auth.isSaas || account.auth.userId.isEmpty) {
             saveCheckinResult(account, today, -1);
             continue;
@@ -770,9 +785,17 @@ class CredentialStore {
   List<CredentialRow> allRows() => rowsFor(const []);
 
   /// 读取某个凭据对应的账号（供批量刷新使用）。
-  Account loadById(String id) {
+  Future<Account> loadById(String id) async {
     final i = _find(id);
     if (i < 0) throw StateError('凭据不存在');
-    return _load(_rows[i]);
+    final row = _rows[i];
+    final account = _load(row);
+    final changed = await device.ensure(account, local: _str(row, 'source') == 'default');
+    final current = _find(id);
+    if (current < 0 || _str(_rows[current], 'generation') != account.auth.credentialGeneration) {
+      throw StateError('凭据已变更，请重试');
+    }
+    if (changed) _writeAccount(account);
+    return account;
   }
 }
